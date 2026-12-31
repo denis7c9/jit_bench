@@ -1489,6 +1489,49 @@ class CoordinatorTest < Minitest::Test
       assert_equal "failed", report.dig("restore", "status")
       assert_equal "restore_failed", store.read_state["phase"]
     end
+
+    # 6. Blank release_id "" classified as unverified (failed/restore_failed), and single read per wait iteration
+    with_tmpdir do |dir|
+      clock = FakeClock.new(1000.0)
+      utc = FakeUtcClock.new
+      store = JitBench::Store.new(dir)
+      store.write_boot_beacon("boot_id" => "pre-rel1", "mode" => "normal", "active_jit" => "yjit", "release_id" => "rel-1")
+      cfg = JitBench::Config.new(
+        state_dir: dir, warmup_sec: "0s", duration_sec: "10s", order: "yjit,yjit",
+        restart_adapter: "puma", state_file: File.join(dir, "puma.state"),
+        release_id: "rel-1", original_jit: "yjit",
+        poll_interval_sec: 0.5, boot_timeout_sec: "1s", max_restart_attempts: 2
+      )
+      reads = 0
+      orig_latest = store.method(:read_latest_snapshot)
+      store.define_singleton_method(:read_latest_snapshot) do
+        reads += 1
+        snap = orig_latest.call
+        # If coordinator ever read latest.json twice in one iteration, return an unknown snapshot on the second read!
+        return snap&.merge("release_id" => "unknown", "boot_id" => "late-swap") if reads == 3
+
+        snap
+      end
+      restarter = FakeRestarter.new(on_restart: lambda { |assignment, _|
+        store.write_snapshot(make_snapshot(
+          run_id: assignment["run_id"], boot_id: "blank-rel", seq: 1, jit: "yjit",
+          release_id: "", started_at: utc.call.iso8601(3), ended_at: utc.call.iso8601(3)
+        ))
+      })
+      io = StringIO.new
+      report = JitBench::Coordinator.new(
+        config: cfg, store: store, restarter: restarter,
+        doctor: FakeDoctor.new(ok: true), clock: clock, utc_clock: utc,
+        sleeper: ->(sec) { clock.advance(sec); utc.advance(sec) },
+        output: io, install_signals: false
+      ).run!
+
+      assert_equal ["boot_A"], restarter.calls.map { |c| c["phase"] }
+      assert_equal "invalid_run", report.dig("evaluation", "status")
+      assert_equal "failed", report.dig("restore", "status")
+      assert_equal "restore_failed", store.read_state["phase"]
+      refute_match(/Verified boot_id=/, io.string)
+    end
   end
 
   def test_failed_preflight_stops_before_writing_assignment

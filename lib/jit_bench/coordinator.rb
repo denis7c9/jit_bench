@@ -380,10 +380,8 @@ module JitBench
 
         while @clock.call <= deadline
           check_abort!
-          check_boot_sources_for_release_change!
-
-          snap = @store.read_latest_snapshot
-          # Check run_id FIRST so a stale latest.json from a previous run never triggers a false handoff.
+          # Validate and consume the exact same latest.json snapshot (single read per iteration).
+          snap = check_boot_sources_for_release_change!
           if snap && snap["run_id"] == @run_id
             if matching_boot_snapshot?(snap, expected_jit: expected_jit, exclude_boot_id: exclude_boot_id)
               if health_ok?
@@ -582,10 +580,10 @@ module JitBench
 
     def check_latest_snapshot_for_release_change!
       snap = @store.read_latest_snapshot
-      return unless snap && snap["run_id"] == @run_id
-      return unless release_mismatch_or_unverified?(@base_release_id, snap["release_id"])
-
-      record_release_violation!(snap["release_id"])
+      if snap && snap["run_id"] == @run_id && release_mismatch_or_unverified?(@base_release_id, snap["release_id"])
+        record_release_violation!(snap["release_id"])
+      end
+      snap
     end
 
     def check_boot_beacon_for_release_change!
@@ -597,14 +595,14 @@ module JitBench
     end
 
     def record_release_violation!(actual_release)
-      if release_differs?(@base_release_id, actual_release)
+      if release_unverified?(@base_release_id, actual_release)
+        @release_changed_to = actual_release.to_s.strip.empty? ? "unknown" : actual_release
+        @release_unverified = true
+        raise ReleaseChangedError, "release unverified (#{@base_release_id} -> #{actual_release.inspect}); stopping without restart"
+      else
         @release_changed_to = actual_release
         @release_unverified = false
         raise ReleaseChangedError, "release changed (#{@base_release_id} -> #{actual_release}); handing off to deploy"
-      else
-        @release_changed_to = actual_release || "unknown"
-        @release_unverified = true
-        raise ReleaseChangedError, "release unverified (#{@base_release_id} -> #{actual_release.inspect}); stopping without restart"
       end
     end
 
@@ -792,33 +790,33 @@ module JitBench
       # Also inspect same-run latest.json in case boot.json lagged behind a new VM.
       latest = @store.read_latest_snapshot
       if latest && latest["run_id"] == run_id && release_mismatch_or_unverified?(expected_release, latest["release_id"])
-        if release_differs?(expected_release, latest["release_id"])
+        if release_unverified?(expected_release, latest["release_id"])
+          log("[JitBench] ERROR: Snapshot reported unknown/missing release_id (expected #{expected_release}) #{context}; refusing restart.")
           return {
-            "status" => "handed_off_to_deploy",
-            "details" => "release changed #{expected_release} -> #{latest["release_id"]} #{context}; did not restart new release"
+            "status" => "failed",
+            "attempts" => attempts,
+            "error" => "snapshot reported unknown/missing release_id (expected #{expected_release}) #{context}; refused restart"
           }
         end
-        log("[JitBench] ERROR: Snapshot reported unknown/missing release_id (expected #{expected_release}) #{context}; refusing restart.")
         return {
-          "status" => "failed",
-          "attempts" => attempts,
-          "error" => "snapshot reported unknown/missing release_id (expected #{expected_release}) #{context}; refused restart"
+          "status" => "handed_off_to_deploy",
+          "details" => "release changed #{expected_release} -> #{latest["release_id"]} #{context}; did not restart new release"
         }
       end
 
       if beacon
-        if release_differs?(expected_release, actual)
-          return {
-            "status" => "handed_off_to_deploy",
-            "details" => "release changed #{expected_release} -> #{actual} #{context}; did not restart new release"
-          }
-        end
         if release_unverified?(expected_release, actual)
           log("[JitBench] ERROR: boot.json reported unknown/missing release_id (expected #{expected_release}) #{context}; refusing restart.")
           return {
             "status" => "failed",
             "attempts" => attempts,
             "error" => "boot.json reported unknown/missing release_id (expected #{expected_release}) #{context}; refused restart"
+          }
+        end
+        if release_differs?(expected_release, actual)
+          return {
+            "status" => "handed_off_to_deploy",
+            "details" => "release changed #{expected_release} -> #{actual} #{context}; did not restart new release"
           }
         end
       elsif release_differs?(expected_release, actual)
@@ -832,16 +830,20 @@ module JitBench
     end
 
     def release_differs?(expected, actual)
-      return false if expected.nil? || actual.nil?
-      return false if expected == "unknown" || actual == "unknown"
+      exp = expected.to_s.strip
+      act = actual.to_s.strip
+      return false if exp.empty? || act.empty?
+      return false if exp == "unknown" || act == "unknown"
 
-      expected != actual
+      exp != act
     end
 
     def release_unverified?(expected, actual)
-      return false if expected.nil? || expected == "unknown"
+      exp = expected.to_s.strip
+      return false if exp.empty? || exp == "unknown"
 
-      actual.nil? || actual.to_s.empty? || actual == "unknown"
+      act = actual.to_s.strip
+      act.empty? || act == "unknown"
     end
 
     def release_mismatch_or_unverified?(expected, actual)
