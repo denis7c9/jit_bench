@@ -200,17 +200,14 @@ module JitBench
       @store.clear_assignment!(run_id: prev_run_id == "unknown" ? nil : prev_run_id)
       @store.clear_command!(run_id: prev_run_id == "unknown" ? nil : prev_run_id)
 
-      # Release changed -> hand off to deploy without restarting the new release.
+      # Release check before ANY recovery restart:
+      # Distinguish absent beacon from a present beacon with missing/unknown release_id.
       beacon = @store.read_boot_beacon
-      observed_release = beacon&.dig("release_id") || current_release
-      if release_differs?(prev_release, observed_release)
-        info = {
-          "run_id" => prev_run_id,
-          "status" => "handed_off_to_deploy",
-          "details" => "release changed #{prev_release} -> #{observed_release}; cleared old assignment without restarting new release"
-        }
-        finalize_recovered_state(prev_state, info, attempts_used)
-        return info
+      observed_release = beacon ? beacon["release_id"] : current_release
+      if (block = restore_release_blocker(run_id: prev_run_id, expected_release: prev_release, beacon: beacon, observed_release: observed_release, attempts: attempts_used, context: "recovery"))
+        block["run_id"] = prev_run_id
+        finalize_recovered_state(prev_state, block, attempts_used)
+        return block
       end
 
       if @config.restart_adapter == "manual"
@@ -559,9 +556,9 @@ module JitBench
       # Detect unexpected VM restart (different boot_id appearing in latest snapshot).
       latest = @store.read_latest_snapshot
       if latest && latest["run_id"] == @run_id && latest["boot_id"] && latest["boot_id"] != boot_id
-        if latest["release_id"] && release_differs?(@base_release_id, latest["release_id"])
-          @release_changed_to = latest["release_id"]
-          raise ReleaseChangedError, "release changed (#{@base_release_id} -> #{latest["release_id"]}); handing off to deploy"
+        if release_mismatch_or_unverified?(@base_release_id, latest["release_id"])
+          @release_changed_to = latest["release_id"] || "unknown"
+          raise ReleaseChangedError, "release changed or unverified (#{@base_release_id} -> #{latest["release_id"].inspect}); handing off to deploy"
         end
         raise RuntimeError, "Unexpected VM restart detected during #{label} (expected boot_id=#{boot_id}, saw #{latest["boot_id"]})"
       end
@@ -657,11 +654,8 @@ module JitBench
       end
 
       beacon = @store.read_boot_beacon
-      if beacon && beacon["release_id"] && release_differs?(@base_release_id, beacon["release_id"])
-        return {
-          "status" => "handed_off_to_deploy",
-          "details" => "release changed #{@base_release_id} -> #{beacon["release_id"]}; did not restart new release"
-        }
+      if (block = restore_release_blocker(run_id: @run_id, expected_release: @base_release_id, beacon: beacon, attempts: 0, context: "before restore"))
+        return block
       end
 
       if @config.restart_adapter == "manual"
@@ -707,13 +701,11 @@ module JitBench
       attempts = 0
 
       while attempts < max_attempts
-        # Recheck boot beacon BEFORE every restart retry so a new or unverified release is never restarted.
+        # Recheck boot beacon AND same-run latest snapshot BEFORE every restart
+        # (including after RestartError timeouts) so a new or unverified VM is never restarted.
         pre_beacon = @store.read_boot_beacon
-        if pre_beacon && release_differs?(expected_release, pre_beacon["release_id"])
-          return {
-            "status" => "handed_off_to_deploy",
-            "details" => "release changed #{expected_release} -> #{pre_beacon["release_id"]} before restore retry; did not restart new release"
-          }
+        if (block = restore_release_blocker(run_id: run_id, expected_release: expected_release, beacon: pre_beacon, attempts: attempts_offset + attempts, context: "before restore retry"))
+          return block
         end
 
         attempts += 1
@@ -725,20 +717,8 @@ module JitBench
 
           while @clock.call <= deadline
             beacon = @store.read_boot_beacon
-            if beacon && release_differs?(expected_release, beacon["release_id"])
-              return {
-                "status" => "handed_off_to_deploy",
-                "details" => "release changed #{expected_release} -> #{beacon["release_id"]} during restore; did not restart new release"
-              }
-            end
-
-            if beacon && beacon["boot_id"] && !exclude_boot_ids&.include?(beacon["boot_id"]) && release_unverified?(expected_release, beacon["release_id"])
-              log("[JitBench] ERROR: Restored VM reported unknown/missing release_id (expected #{expected_release}); stopping retries.")
-              return {
-                "status" => "failed",
-                "attempts" => attempts_offset + attempts,
-                "error" => "new VM reported unknown/missing release_id (expected #{expected_release}); stopped restore retries"
-              }
+            if (block = restore_release_blocker(run_id: run_id, expected_release: expected_release, beacon: beacon, attempts: attempts_offset + attempts, context: "during restore"))
+              return block
             end
 
             if valid_restore_beacon?(beacon, exclude_boot_ids: exclude_boot_ids, expected_jit: expected_jit, expected_release: expected_release) && health_ok?
@@ -777,6 +757,53 @@ module JitBench
       end
 
       true
+    end
+
+    # Returns a terminal blocker hash if a present boot.json or same-run latest.json
+    # shows a different or unverified (missing/unknown) release_id when expected_release is known.
+    def restore_release_blocker(run_id:, expected_release:, beacon:, attempts:, context:, observed_release: :from_beacon)
+      actual = observed_release == :from_beacon ? beacon&.dig("release_id") : observed_release
+
+      # Also inspect same-run latest.json in case boot.json lagged behind a new VM.
+      latest = @store.read_latest_snapshot
+      if latest && latest["run_id"] == run_id && release_mismatch_or_unverified?(expected_release, latest["release_id"])
+        if release_differs?(expected_release, latest["release_id"])
+          return {
+            "status" => "handed_off_to_deploy",
+            "details" => "release changed #{expected_release} -> #{latest["release_id"]} #{context}; did not restart new release"
+          }
+        end
+        log("[JitBench] ERROR: Snapshot reported unknown/missing release_id (expected #{expected_release}) #{context}; refusing restart.")
+        return {
+          "status" => "failed",
+          "attempts" => attempts,
+          "error" => "snapshot reported unknown/missing release_id (expected #{expected_release}) #{context}; refused restart"
+        }
+      end
+
+      if beacon
+        if release_differs?(expected_release, actual)
+          return {
+            "status" => "handed_off_to_deploy",
+            "details" => "release changed #{expected_release} -> #{actual} #{context}; did not restart new release"
+          }
+        end
+        if release_unverified?(expected_release, actual)
+          log("[JitBench] ERROR: boot.json reported unknown/missing release_id (expected #{expected_release}) #{context}; refusing restart.")
+          return {
+            "status" => "failed",
+            "attempts" => attempts,
+            "error" => "boot.json reported unknown/missing release_id (expected #{expected_release}) #{context}; refused restart"
+          }
+        end
+      elsif release_differs?(expected_release, actual)
+        return {
+          "status" => "handed_off_to_deploy",
+          "details" => "release changed #{expected_release} -> #{actual} #{context}; did not restart new release"
+        }
+      end
+
+      nil
     end
 
     def release_differs?(expected, actual)
