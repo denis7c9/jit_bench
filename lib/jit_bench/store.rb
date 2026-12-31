@@ -143,39 +143,45 @@ module JitBench
       read_json(latest_snapshot_path, allow_missing: :ignore_corrupt)
     end
 
-    # Returns only snapshots with seq > after_seq, sorted by integer seq.
-    # Avoids re-reading/parsing earlier JSON history on every poll.
-    def read_snapshots_after(run_id:, boot_id:, after_seq: 0)
+    # O(1) incremental snapshot reader: probes sequential snapshot paths
+    # starting at after_seq + 1 without scanning the entire snapshots directory.
+    # Also detects sequence gaps immediately via latest.json (written after each seq).
+    def read_snapshots_after(run_id:, boot_id:, after_seq: 0, limit: nil)
       return [] unless Dir.exist?(snapshots_dir)
 
-      prefix = "#{sanitize_id(run_id)}-#{sanitize_id(boot_id)}-"
-      entries = []
-      Dir.each_child(snapshots_dir) do |name|
-        next unless name.start_with?(prefix) && name.end_with?(".json")
+      results = []
+      next_seq = after_seq.to_i + 1
 
-        seq_str = name.delete_prefix(prefix).delete_suffix(".json")
-        next unless seq_str.match?(/\A\d+\z/)
+      loop do
+        break if limit && results.size >= limit
 
-        seq = seq_str.to_i
-        next if seq <= after_seq
+        path = snapshot_path(run_id, boot_id, next_seq)
+        break unless File.exist?(path)
 
-        entries << [seq, File.join(snapshots_dir, name)]
+        snap = read_json(path, allow_missing: :ignore_corrupt)
+        break unless snap
+
+        results << snap
+        next_seq += 1
       end
 
-      entries.sort_by!(&:first)
-      entries.filter_map do |_seq, path|
-        read_json(path, allow_missing: :ignore_corrupt)
+      # If no contiguous next_seq file existed yet, check latest.json to detect a gap
+      # without listing all directory entries on every poll.
+      if results.empty?
+        latest = read_latest_snapshot
+        if latest && latest["run_id"] == run_id && latest["boot_id"] == boot_id && latest["seq"].to_i > next_seq
+          results << latest
+        end
       end
+
+      results
     end
 
     def read_snapshots_for(run_id:, boot_id: nil)
       return [] unless Dir.exist?(snapshots_dir)
 
-      if boot_id
-        return read_snapshots_after(run_id: run_id, boot_id: boot_id, after_seq: 0)
-      end
-
       prefix = "#{sanitize_id(run_id)}-"
+      prefix += "#{sanitize_id(boot_id)}-" if boot_id
       Dir.glob(File.join(snapshots_dir, "#{prefix}*.json")).sort_by do |path|
         base = File.basename(path, ".json")
         base.split("-").last.to_i

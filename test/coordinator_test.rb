@@ -891,6 +891,233 @@ class CoordinatorTest < Minitest::Test
     end
   end
 
+  def test_pre_run_boot_beacon_not_accepted_as_restore_and_failed_restore_persists_phase
+    with_tmpdir do |dir|
+      clock = FakeClock.new(1000.0)
+      utc = FakeUtcClock.new
+      store = JitBench::Store.new(dir)
+      # Pre-run normal beacon already exists before the experiment starts.
+      store.write_boot_beacon("boot_id" => "pre-run-boot", "mode" => "normal", "active_jit" => "yjit", "release_id" => "rel-1")
+
+      cfg = JitBench::Config.new(
+        state_dir: dir,
+        warmup_sec: "0s",
+        duration_sec: "10s",
+        order: "yjit,yjit",
+        restart_adapter: "puma",
+        state_file: File.join(dir, "puma.state"),
+        release_id: "rel-1",
+        poll_interval_sec: 5.0,
+        boot_timeout_sec: "5s",
+        max_restart_attempts: 1
+      )
+      restarter = FakeRestarter.new # never boots a new VM!
+
+      report = JitBench::Coordinator.new(
+        config: cfg, store: store, restarter: restarter,
+        doctor: FakeDoctor.new(ok: true), clock: clock, utc_clock: utc,
+        sleeper: ->(sec) { clock.advance(sec); utc.advance(sec) },
+        output: StringIO.new, install_signals: false
+      ).run!
+
+      assert_equal "failed", report.dig("restore", "status")
+      assert_equal "restore_failed", store.read_state["phase"]
+
+      # recover! must see restore_failed (NOT return nil!)
+      rec = JitBench::Coordinator.new(
+        config: cfg, store: store, restarter: restarter,
+        doctor: FakeDoctor.new(ok: true), clock: clock, utc_clock: utc,
+        sleeper: ->(sec) { clock.advance(sec); utc.advance(sec) },
+        output: StringIO.new, install_signals: false
+      ).recover!
+      refute_nil rec
+      assert_equal "failed", rec["status"]
+    end
+  end
+
+  def test_two_failing_preflights_never_trigger_restore_restart
+    with_tmpdir do |dir|
+      store = JitBench::Store.new(dir)
+      cfg = JitBench::Config.new(state_dir: dir, restart_adapter: "puma", state_file: File.join(dir, "puma.state"), order: "yjit,zjit")
+      restarter = FakeRestarter.new
+
+      2.times do
+        assert_raises(JitBench::PreflightError) do
+          JitBench::Coordinator.new(
+            config: cfg, store: store, restarter: restarter,
+            doctor: FakeDoctor.new(ok: false), output: StringIO.new, install_signals: false
+          ).run!
+        end
+      end
+
+      assert_empty restarter.calls
+      assert_equal "done", store.read_state["phase"]
+      assert_equal "skipped", store.read_state["restore_status"]
+    end
+  end
+
+  def test_stale_latest_snapshot_ignored_and_restore_retry_rechecks_release_beacon
+    with_tmpdir do |dir|
+      clock = FakeClock.new(1000.0)
+      utc = FakeUtcClock.new
+      store = JitBench::Store.new(dir)
+      # Stale latest.json from a PREVIOUS run with a different release_id
+      store.write_snapshot(make_snapshot(run_id: "old-run", boot_id: "old-boot", seq: 1, jit: "yjit", release_id: "rel-ancient"))
+
+      cfg = JitBench::Config.new(
+        state_dir: dir,
+        warmup_sec: "0s",
+        duration_sec: "10s",
+        order: "yjit,yjit",
+        restart_adapter: "puma",
+        state_file: File.join(dir, "puma.state"),
+        release_id: "rel-1",
+        original_jit: "yjit",
+        poll_interval_sec: 2.0,
+        boot_timeout_sec: "2s",
+        command_timeout_sec: "2s",
+        max_restart_attempts: 2
+      )
+      restore_calls = 0
+      restarter = FakeRestarter.new(on_restart: lambda { |assignment, _|
+        if assignment["phase"] == "restore"
+          restore_calls += 1
+          # First restore attempt does NOT boot in time; new release appears just after timeout!
+          if restore_calls == 1
+            store.write_boot_beacon("boot_id" => "boot-new-rel", "mode" => "normal", "active_jit" => "yjit", "release_id" => "rel-2")
+          end
+        else
+          vm = SimVM.new(store: store, run_id: assignment["run_id"], boot_id: "b-1", jit: "yjit", utc_clock: utc, release_id: "rel-1")
+          vm.emit_boot!
+        end
+      })
+
+      report = JitBench::Coordinator.new(
+        config: cfg, store: store, restarter: restarter,
+        doctor: FakeDoctor.new(ok: true), clock: clock, utc_clock: utc,
+        sleeper: ->(sec) { clock.advance(sec); utc.advance(sec) },
+        output: StringIO.new, install_signals: false
+      ).run!
+
+      # Must NOT have triggered false deploy handoff on stale old-run snapshot
+      assert_equal "boot_A", restarter.calls[0]["phase"]
+      # Must NOT call restore a SECOND time after rel-2 beacon appeared!
+      assert_equal 1, restore_calls
+      assert_equal "handed_off_to_deploy", report.dig("restore", "status")
+    end
+  end
+
+  def test_warmup_ack_plus_measure_tail_in_same_batch_preserves_all_requests
+    with_tmpdir do |dir|
+      clock = FakeClock.new(1000.0)
+      utc = FakeUtcClock.new
+      store = JitBench::Store.new(dir)
+      cfg = JitBench::Config.new(
+        state_dir: dir,
+        warmup_sec: "10s",
+        duration_sec: "20s",
+        order: "yjit,yjit",
+        restart_adapter: "puma",
+        state_file: File.join(dir, "puma.state"),
+        release_id: "rel-1",
+        original_jit: "yjit",
+        poll_interval_sec: 5.0,
+        command_timeout_sec: "10s",
+        thresholds: { min_events: 100 }
+      )
+      active_vm = nil
+      emitted_tail = false
+      restarter = FakeRestarter.new(on_restart: lambda { |assignment, _|
+        if assignment["phase"] == "restore"
+          store.write_boot_beacon("boot_id" => "boot-restored", "mode" => "normal", "active_jit" => "yjit", "release_id" => "rel-1")
+        else
+          active_vm = SimVM.new(store: store, run_id: assignment["run_id"], boot_id: "b-#{assignment["phase"]}", jit: "yjit", utc_clock: utc)
+          active_vm.emit_boot!
+        end
+      })
+      sleeper = lambda do |sec|
+        clock.advance(sec)
+        utc.advance(sec)
+        next unless active_vm
+
+        cmd = store.read_command
+        if cmd && cmd["reason"] == "end:warmup_A" && !emitted_tail
+          emitted_tail = true
+          # Emit warmup ack (seq 2, 11 req) AND next interval (seq 3, 100 req) in ONE poll turn!
+          active_vm.ack_pending_command!(requests: 11, duration_sec: 10.0, p_ms: 120.0)
+          active_vm.emit_interval!(requests: 100, duration_sec: 10.0, p_ms: 20.0)
+        elsif cmd
+          active_vm.ack_pending_command!(requests: 10, duration_sec: 10.0, p_ms: 20.0)
+        end
+      end
+
+      report = JitBench::Coordinator.new(
+        config: cfg, store: store, restarter: restarter,
+        doctor: FakeDoctor.new(ok: true), clock: clock, utc_clock: utc,
+        sleeper: sleeper, output: StringIO.new, install_signals: false
+      ).run!
+
+      pa = report["phase_a"]
+      assert_equal 11, pa["warmup"]["requests"]
+      assert_equal 110, pa["measured"]["requests"], "seq 3 tail (100 req) + final ack (10 req) must ALL be preserved"
+      assert_equal 121, pa["full"]["requests"]
+    end
+  end
+
+  def test_overflow_batch_followed_by_normal_final_ack_still_triggers_guardrail
+    with_tmpdir do |dir|
+      clock = FakeClock.new(1000.0)
+      utc = FakeUtcClock.new
+      store = JitBench::Store.new(dir)
+      cfg = JitBench::Config.new(
+        state_dir: dir,
+        warmup_sec: "0s",
+        duration_sec: "10s",
+        order: "yjit,zjit",
+        restart_adapter: "puma",
+        state_file: File.join(dir, "puma.state"),
+        release_id: "rel-1",
+        original_jit: "yjit",
+        poll_interval_sec: 5.0,
+        command_timeout_sec: "10s",
+        max_p95_ms: 1000.0
+      )
+      active_vm = nil
+      restarter = FakeRestarter.new(on_restart: lambda { |assignment, _|
+        if assignment["phase"] == "restore"
+          store.write_boot_beacon("boot_id" => "boot-restored", "mode" => "normal", "active_jit" => "yjit", "release_id" => "rel-1")
+        else
+          active_vm = SimVM.new(store: store, run_id: assignment["run_id"], boot_id: "b-1", jit: "yjit", utc_clock: utc)
+          active_vm.emit_boot!
+        end
+      })
+      sleeper = lambda do |sec|
+        clock.advance(sec)
+        utc.advance(sec)
+        next unless active_vm
+
+        cmd = store.read_command
+        if cmd && cmd["reason"] == "end:measure_A"
+          # Emit 90s overflow batch FIRST, followed by a NORMAL final ack in the same poll!
+          active_vm.emit_interval!(requests: 100, duration_sec: 5.0, p_ms: 90_000.0)
+          active_vm.ack_pending_command!(requests: 10, duration_sec: 5.0, p_ms: 15.0)
+        elsif cmd
+          active_vm.ack_pending_command!(requests: 0, duration_sec: 1.0, p_ms: 15.0)
+        end
+      end
+
+      report = JitBench::Coordinator.new(
+        config: cfg, store: store, restarter: restarter,
+        doctor: FakeDoctor.new(ok: true), clock: clock, utc_clock: utc,
+        sleeper: sleeper, output: StringIO.new, install_signals: false
+      ).run!
+
+      assert_equal %w[boot_A restore], restarter.calls.map { |c| c["phase"] }, "must NOT start phase B after overflow batch"
+      assert_equal "invalid_run", report.dig("evaluation", "status")
+      assert_match(/p95 guardrail exceeded.*overflow/i, report.dig("evaluation", "reasons").join("; "))
+    end
+  end
+
   def test_failed_preflight_stops_before_writing_assignment
     with_tmpdir do |dir|
       store = JitBench::Store.new(dir)

@@ -106,37 +106,20 @@ module JitBench
         true
       end
 
-      # Called inside the initializer to enable the assigned JIT and start collecting,
-      # OR to emit a lightweight normal-mode boot beacon when no valid assignment exists.
+      # Called inside the initializer to enable the assigned JIT and start collecting.
+      # For normal boots (no active assignment), beacon emission happens later in
+      # emit_normal_boot_beacon! (config.after_initialize) so Rails' own
+      # :enable_yjit / :enable_zjit initializers have already run.
       def activate!(env: ENV, app_root: nil, store: nil, collector_options: {}, eligibility_opts: {})
         return nil unless eligible_process?(env: env, **eligibility_opts)
 
         store ||= Store.new(state_dir(env: env, app_root: app_root))
         root = app_root || Dir.pwd
         release = Runtime.release_id(app_root: root, env: env)
-        raw_assignment = store.read_assignment(ignore_corrupt: true)
         assignment = @active_assignment || load_valid_assignment(store: store, current_release_id: release)
+        return nil unless assignment
+
         boot_id = Runtime.boot_id
-
-        unless assignment
-          rejected_reason =
-            if raw_assignment && raw_assignment["release_id"] && release != "unknown" && raw_assignment["release_id"] != release
-              "release_mismatch:#{raw_assignment["release_id"]}->#{release}"
-            elsif raw_assignment
-              "expired_or_invalid_assignment"
-            end
-          write_boot_beacon!(
-            store: store,
-            boot_id: boot_id,
-            mode: "normal",
-            release_id: release,
-            active_jit: Runtime.active_jit,
-            run_id: raw_assignment&.dig("run_id"),
-            rejected_reason: rejected_reason
-          )
-          return nil
-        end
-
         target_jit = assignment.fetch("expected_jit")
         Runtime.enable_jit!(target_jit)
 
@@ -173,6 +156,34 @@ module JitBench
         @collector
       end
 
+      # Emits a normal-mode boot.json beacon after Rails finishes initializing
+      # (including :enable_yjit / :enable_zjit), so active_jit reflects reality.
+      def emit_normal_boot_beacon!(env: ENV, app_root: nil, store: nil, eligibility_opts: {})
+        return nil unless eligible_process?(env: env, **eligibility_opts)
+        return nil if @collector&.running? || @active_assignment
+
+        store ||= Store.new(state_dir(env: env, app_root: app_root))
+        root = app_root || Dir.pwd
+        release = Runtime.release_id(app_root: root, env: env)
+        raw_assignment = store.read_assignment(ignore_corrupt: true)
+        rejected_reason =
+          if raw_assignment && raw_assignment["release_id"] && release != "unknown" && raw_assignment["release_id"] != release
+            "release_mismatch:#{raw_assignment["release_id"]}->#{release}"
+          elsif raw_assignment
+            "expired_or_invalid_assignment"
+          end
+
+        write_boot_beacon!(
+          store: store,
+          boot_id: Runtime.boot_id,
+          mode: "normal",
+          release_id: release,
+          active_jit: Runtime.active_jit,
+          run_id: raw_assignment&.dig("run_id"),
+          rejected_reason: rejected_reason
+        )
+      end
+
       def reset!
         @collector&.stop!(flush_final: false)
         @collector = nil
@@ -190,6 +201,12 @@ module JitBench
 
       initializer "jit_bench.activate", after: :load_config_initializers do
         JitBench::RailsIntegration.activate!
+      end
+
+      # Emit normal-mode boot beacon AFTER :enable_yjit / :enable_zjit so
+      # active_jit reflects the real JIT enabled by Rails.
+      config.after_initialize do
+        JitBench::RailsIntegration.emit_normal_boot_beacon!
       end
 
       at_exit do

@@ -29,7 +29,7 @@ class RailtieTest < Minitest::Test
     refute JitBench::RailsIntegration.eligible_process?(env: env, program_name: "rails", argv: ["server"], rails_console: true)
   end
 
-  def test_activate_writes_normal_boot_beacon_on_release_mismatch_without_starting_collector
+  def test_emit_normal_boot_beacon_runs_after_initialize_without_starting_collector
     with_tmpdir do |dir|
       store = JitBench::Store.new(dir)
       store.write_assignment(
@@ -45,9 +45,17 @@ class RailtieTest < Minitest::Test
         eligibility_opts: { program_name: "puma", argv: [] }
       )
       assert_nil collector
-      beacon = store.read_boot_beacon
+      # Normal-mode beacon is emitted in config.after_initialize (AFTER :enable_yjit / :enable_zjit)
+      assert_nil store.read_boot_beacon
+
+      beacon = JitBench::RailsIntegration.emit_normal_boot_beacon!(
+        env: env,
+        store: store,
+        eligibility_opts: { program_name: "puma", argv: [] }
+      )
       assert_equal "normal", beacon["mode"]
       assert_equal "rel-new", beacon["release_id"]
+      assert_equal JitBench::Runtime.active_jit, beacon["active_jit"]
       assert_match(/release_mismatch:rel-old->rel-new/, beacon["rejected_reason"])
     ensure
       JitBench::RailsIntegration.reset!

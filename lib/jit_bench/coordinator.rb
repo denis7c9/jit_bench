@@ -29,11 +29,13 @@ module JitBench
       @state = nil
       @invalid_reasons = []
       @aborted = false
+      @abort_reason = nil
       @abort_signal = nil
       @phase_data = {}
       @base_release_id = nil
       @base_fingerprint = nil
       @assignment_changed = false
+      @pre_run_boot_id = nil
       @last_experiment_boot_id = nil
       @expected_original_jit = config.original_jit
       @restore_done = false
@@ -109,9 +111,22 @@ module JitBench
       safe_persist_state!
 
       log(plan_summary)
-      run_preflight!
+      begin
+        run_preflight!
+      rescue StandardError => e
+        # No assignment was written and no restart was issued — mark done so
+        # subsequent runs do not trigger recovery restarts.
+        @state["phase"] = "done"
+        @state["finished_at"] = now_iso
+        @state["result_status"] = "preflight_failed"
+        @state["restore_status"] = "skipped"
+        @state["error"] = e.message
+        safe_persist_state!
+        raise
+      end
 
       @base_release_id = @config.release_id || Runtime.release_id
+      @pre_run_boot_id = @store.read_boot_beacon&.dig("boot_id")
       capture_initial_original_jit!
 
       jit_a, jit_b = @config.order
@@ -138,7 +153,7 @@ module JitBench
       safe_write_report(report)
       emit_report(report)
 
-      @state["phase"] = "done"
+      @state["phase"] = restore_info["status"] == "failed" ? "restore_failed" : "done"
       @state["finished_at"] = now_iso
       @state["result_status"] = report.dig("evaluation", "status")
       @state["restore_status"] = restore_info["status"]
@@ -150,6 +165,12 @@ module JitBench
     def recover_previous_run_if_needed!(standalone: false)
       prev_state = @store.read_state
       prev_assignment = @store.read_assignment(ignore_corrupt: true)
+
+      # Never trigger recovery restarts for untouched runs that failed before writing assignment.json.
+      if prev_assignment.nil? && prev_state && !prev_state["assignment_written"] && %w[init preflight].include?(prev_state["phase"])
+        return nil
+      end
+
       needs_recovery = (prev_state && prev_state["phase"] != "done") || !prev_assignment.nil?
       return nil unless needs_recovery
 
@@ -202,7 +223,7 @@ module JitBench
         run_id: prev_run_id,
         expected_release: prev_release,
         expected_jit: prev_orig_jit,
-        exclude_boot_id: prev_boot_id,
+        exclude_boot_ids: [prev_boot_id, beacon&.dig("boot_id")].compact.uniq,
         max_attempts: remaining,
         attempts_offset: attempts_used,
         on_attempt: ->(total) {
@@ -263,8 +284,12 @@ module JitBench
 
       transition!(boot_phase, expected_jit: jit_name)
       assignment = build_assignment(phase: boot_phase, expected_jit: jit_name)
-      @store.write_assignment(assignment)
       @assignment_changed = true
+      @state["assignment_written"] = true
+      @state["release_id"] = @base_release_id
+      @state["original_jit"] = @expected_original_jit
+      safe_persist_state!
+      @store.write_assignment(assignment)
 
       boot_snap = restart_and_wait_for_boot!(
         assignment: assignment,
@@ -347,15 +372,18 @@ module JitBench
           check_boot_beacon_for_release_change!
 
           snap = @store.read_latest_snapshot
-          if snap && snap["release_id"] && release_differs?(@base_release_id, snap["release_id"])
-            @release_changed_to = snap["release_id"]
-            raise ReleaseChangedError, "release changed (#{@base_release_id} -> #{snap["release_id"]}); handing off to deploy"
-          end
+          # Check run_id FIRST so a stale latest.json from a previous run never triggers a false handoff.
+          if snap && snap["run_id"] == @run_id
+            if snap["release_id"] && release_differs?(@base_release_id, snap["release_id"])
+              @release_changed_to = snap["release_id"]
+              raise ReleaseChangedError, "release changed (#{@base_release_id} -> #{snap["release_id"]}); handing off to deploy"
+            end
 
-          if matching_boot_snapshot?(snap, expected_jit: expected_jit, exclude_boot_id: exclude_boot_id)
-            if health_ok?
-              log("[JitBench] Verified boot_id=#{snap["boot_id"]} jit=#{snap["active_jit"].upcase} release=#{snap["release_id"]}")
-              return snap
+            if matching_boot_snapshot?(snap, expected_jit: expected_jit, exclude_boot_id: exclude_boot_id)
+              if health_ok?
+                log("[JitBench] Verified boot_id=#{snap["boot_id"]} jit=#{snap["active_jit"].upcase} release=#{snap["release_id"]}")
+                return snap
+              end
             end
           end
 
@@ -395,9 +423,9 @@ module JitBench
 
         new_snaps = drain_new_snapshots!(boot_id: boot_id, expected_jit: expected_jit, label: label)
         unless new_snaps.empty?
+          new_snaps.each { |snap| check_snapshot_guardrails!(snap, label) }
           collected.concat(new_snaps)
           last_heartbeat_mono = @clock.call
-          check_guardrails!(collected, label)
         end
 
         check_heartbeat_freshness!(last_heartbeat_mono, collected.last, label)
@@ -416,9 +444,6 @@ module JitBench
         collect_into: collected,
         label: label
       )
-
-      # Enforce guardrails on the final boundary snapshot too.
-      check_guardrails!(collected, label) unless collected.empty?
 
       if require_coverage
         covered_sec = collected.sum { |s| s["duration_sec"].to_f }
@@ -457,8 +482,11 @@ module JitBench
         check_abort!
         check_boot_beacon_for_release_change!
 
-        new_snaps = drain_new_snapshots!(boot_id: boot_id, expected_jit: expected_jit, label: label)
+        # Stop advancing @cursor_seq right at the acked command_id so any
+        # subsequent interval snapshots stay intact for the next window!
+        new_snaps = drain_new_snapshots!(boot_id: boot_id, expected_jit: expected_jit, label: label, stop_at_command_id: cmd_id)
         new_snaps.each do |snap|
+          check_snapshot_guardrails!(snap, label) if collect_into
           collect_into << snap if collect_into
           if snap["command_id"] == cmd_id
             acked = true
@@ -478,10 +506,12 @@ module JitBench
       @pending_command = nil
     end
 
-    # Reads only snapshots with seq > @cursor_seq (O(1) JSON reads per poll),
+    # Reads only snapshots with seq > @cursor_seq (O(1) JSON probes per poll),
     # enforces contiguous sequence numbers, active JIT, release match, and
     # rejects unexpected stop/expiry or VM restarts.
-    def drain_new_snapshots!(boot_id:, expected_jit:, label:)
+    # When stop_at_command_id is provided, stops advancing @cursor_seq right at
+    # that snapshot so later snapshots remain unread for the next window.
+    def drain_new_snapshots!(boot_id:, expected_jit:, label:, stop_at_command_id: nil)
       new_snaps = @store.read_snapshots_after(run_id: @run_id, boot_id: boot_id, after_seq: @cursor_seq)
       accepted = []
 
@@ -510,6 +540,7 @@ module JitBench
         end
 
         accepted << snap
+        break if stop_at_command_id && snap["command_id"] == stop_at_command_id
       end
 
       # Detect unexpected VM restart (different boot_id appearing in latest snapshot).
@@ -543,6 +574,7 @@ module JitBench
     def check_boot_beacon_for_release_change!
       beacon = @store.read_boot_beacon
       return unless beacon && beacon["release_id"]
+      return if @pre_run_boot_id && beacon["boot_id"] == @pre_run_boot_id
       return unless release_differs?(@base_release_id, beacon["release_id"])
 
       @release_changed_to = beacon["release_id"]
@@ -550,22 +582,25 @@ module JitBench
     end
 
     def check_guardrails!(collected, label)
-      return if collected.empty?
+      collected.each { |snap| check_snapshot_guardrails!(snap, label) }
+    end
 
-      latest = collected.last
-      if @config.max_rss_mib && latest["rss_mib"] && latest["rss_mib"].to_f > @config.max_rss_mib
-        raise RuntimeError, "RSS guardrail exceeded in #{label}: #{latest["rss_mib"]} MiB > #{@config.max_rss_mib} MiB"
+    def check_snapshot_guardrails!(snap, label)
+      return unless snap
+
+      if @config.max_rss_mib && snap["rss_mib"] && snap["rss_mib"].to_f > @config.max_rss_mib
+        raise RuntimeError, "RSS guardrail exceeded in #{label}: #{snap["rss_mib"]} MiB > #{@config.max_rss_mib} MiB"
       end
 
-      if @config.max_error_pct && latest["requests"].to_i.positive?
-        err_pct = (latest["errors"].to_f / latest["requests"].to_f) * 100.0
+      if @config.max_error_pct && snap["requests"].to_i.positive?
+        err_pct = (snap["errors"].to_f / snap["requests"].to_f) * 100.0
         if err_pct > @config.max_error_pct
           raise RuntimeError, format("Error rate guardrail exceeded in %s: %.2f%% > %.2f%%", label, err_pct, @config.max_error_pct)
         end
       end
 
-      if @config.max_p95_ms && latest["histogram"]
-        p95 = Histogram.from_h(latest["histogram"]).percentile_result(95)
+      if @config.max_p95_ms && snap["histogram"]
+        p95 = Histogram.from_h(snap["histogram"]).percentile_result(95)
         if p95 == :overflow
           raise RuntimeError, format("p95 guardrail exceeded in %s: overflow (> %.0fms) > %.1fms", label, Histogram::MAX_VALUE, @config.max_p95_ms)
         elsif p95.is_a?(Numeric) && p95 > @config.max_p95_ms
@@ -623,11 +658,12 @@ module JitBench
         return { "status" => "manual_pending", "details" => "assignment cleared; manual restart requested" }
       end
 
+      pre_restore_boot_id = @store.read_boot_beacon&.dig("boot_id")
       execute_verified_restore(
         run_id: @run_id,
         expected_release: @base_release_id,
         expected_jit: @expected_original_jit,
-        exclude_boot_id: @last_experiment_boot_id,
+        exclude_boot_ids: [@pre_run_boot_id, @last_experiment_boot_id, pre_restore_boot_id].compact.uniq,
         max_attempts: @config.max_restart_attempts,
         attempts_offset: 0,
         on_attempt: ->(total) {
@@ -638,17 +674,36 @@ module JitBench
     end
 
     # Verifies restore strictly:
-    #   1. A NEW boot_id must appear in boot.json (not the experiment VM!).
-    #   2. mode must be "normal" (assignment no longer active).
-    #   3. active_jit must match expected_jit when known.
-    #   4. release_id must match expected_release (else hand off to deploy!).
-    #   5. health_check must pass (when configured).
-    def execute_verified_restore(run_id:, expected_release:, expected_jit:, exclude_boot_id:,
+    #   1. Expected original JIT must be known (explicit --original-jit or pre-run normal beacon).
+    #   2. A NEW boot_id must appear in boot.json (not pre-run, experiment, or pre-restore VM).
+    #   3. mode must be "normal" (assignment no longer active).
+    #   4. active_jit must match expected_jit.
+    #   5. release_id must match expected_release (else hand off to deploy WITHOUT restarting!).
+    #   6. health_check must pass (when configured).
+    def execute_verified_restore(run_id:, expected_release:, expected_jit:, exclude_boot_ids:,
                                  max_attempts:, attempts_offset: 0, on_attempt: nil)
-      restore_assignment = { "run_id" => run_id, "phase" => "restore", "expected_jit" => expected_jit || "original" }
+      if expected_jit.nil? || expected_jit.to_s.empty?
+        log("[JitBench] ERROR: Cannot verify restore because original_jit is unknown (pass --original-jit or emit pre-run boot.json).")
+        return {
+          "status" => "failed",
+          "attempts" => attempts_offset,
+          "error" => "original_jit is unknown; cannot verify restored JIT"
+        }
+      end
+
+      restore_assignment = { "run_id" => run_id, "phase" => "restore", "expected_jit" => expected_jit }
       attempts = 0
 
       while attempts < max_attempts
+        # Recheck boot beacon BEFORE every restart retry so a new release is never restarted.
+        pre_beacon = @store.read_boot_beacon
+        if pre_beacon && pre_beacon["release_id"] && release_differs?(expected_release, pre_beacon["release_id"])
+          return {
+            "status" => "handed_off_to_deploy",
+            "details" => "release changed #{expected_release} -> #{pre_beacon["release_id"]} before restore retry; did not restart new release"
+          }
+        end
+
         attempts += 1
         on_attempt&.call(attempts_offset + attempts)
 
@@ -665,7 +720,7 @@ module JitBench
               }
             end
 
-            if valid_restore_beacon?(beacon, exclude_boot_id: exclude_boot_id, expected_jit: expected_jit, expected_release: expected_release) && health_ok?
+            if valid_restore_beacon?(beacon, exclude_boot_ids: exclude_boot_ids, expected_jit: expected_jit, expected_release: expected_release) && health_ok?
               log("[JitBench] Restore confirmed: boot_id=#{beacon["boot_id"]} jit=#{beacon["active_jit"].to_s.upcase} (attempt #{attempts}).")
               return {
                 "status" => "ok",
@@ -690,10 +745,10 @@ module JitBench
       }
     end
 
-    def valid_restore_beacon?(beacon, exclude_boot_id:, expected_jit:, expected_release:)
+    def valid_restore_beacon?(beacon, exclude_boot_ids:, expected_jit:, expected_release:)
       return false unless beacon.is_a?(Hash)
       return false unless beacon["boot_id"]
-      return false if exclude_boot_id && beacon["boot_id"] == exclude_boot_id
+      return false if exclude_boot_ids && exclude_boot_ids.include?(beacon["boot_id"])
       return false unless beacon["mode"] == "normal"
       return false if expected_jit && beacon["active_jit"] != expected_jit
       return false if expected_release && expected_release != "unknown" && beacon["release_id"] && beacon["release_id"] != "unknown" && beacon["release_id"] != expected_release
@@ -821,6 +876,7 @@ module JitBench
         "updated_at" => now_iso,
         "pid" => Process.pid,
         "restart_adapter" => @config.restart_adapter,
+        "assignment_written" => false,
         "restore_attempts" => 0
       }
     end

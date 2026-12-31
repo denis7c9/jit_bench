@@ -51,8 +51,9 @@ class StoreTest < Minitest::Test
       seqs = store.read_snapshots_for(run_id: "r1", boot_id: "b1").map { |s| s["seq"] }
       assert_equal [1, 2, 10], seqs
 
+      store.write_snapshot("run_id" => "r1", "boot_id" => "b1", "seq" => 3)
       after = store.read_snapshots_after(run_id: "r1", boot_id: "b1", after_seq: 2).map { |s| s["seq"] }
-      assert_equal [10], after
+      assert_equal [3], after
     end
   end
 
@@ -74,7 +75,7 @@ class StoreTest < Minitest::Test
     end
   end
 
-  def test_read_snapshots_after_skips_parsing_old_history
+  def test_read_snapshots_after_avoids_dir_scan_and_detects_gaps_via_latest
     with_tmpdir do |dir|
       store = JitBench::Store.new(dir)
       (1..20).each do |seq|
@@ -91,6 +92,17 @@ class StoreTest < Minitest::Test
       new_snaps = store.read_snapshots_after(run_id: "r1", boot_id: "b1", after_seq: 19)
       assert_equal [20], new_snaps.map { |s| s["seq"] }
       assert_equal 1, reads
+
+      # Verify Dir.each_child is NOT called on steady-state polls, while gaps are still detected via latest.json
+      store.write_snapshot("run_id" => "r1", "boot_id" => "b1", "seq" => 25)
+      orig_each_child = Dir.method(:each_child)
+      Dir.singleton_class.send(:define_method, :each_child) { |*| raise "must not scan snapshots dir" }
+      begin
+        gap_snaps = store.read_snapshots_after(run_id: "r1", boot_id: "b1", after_seq: 20)
+      ensure
+        Dir.singleton_class.send(:define_method, :each_child, orig_each_child)
+      end
+      assert_equal [25], gap_snaps.map { |s| s["seq"] }
     end
   end
 end
