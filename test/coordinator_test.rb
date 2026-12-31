@@ -1295,7 +1295,8 @@ class CoordinatorTest < Minitest::Test
 
       assert_equal ["boot_A"], restarter.calls.map { |c| c["phase"] }, "must NOT run boot_B or restart unverified unknown release"
       assert_equal "invalid_run", report.dig("evaluation", "status")
-      assert_equal "handed_off_to_deploy", report.dig("restore", "status")
+      assert_equal "failed", report.dig("restore", "status")
+      assert_equal "restore_failed", store.read_state["phase"]
     end
 
     # 3. Restore VM reporting release_id="unknown" stops after 1 attempt (never loops max_restart_attempts)
@@ -1444,7 +1445,49 @@ class CoordinatorTest < Minitest::Test
       ).run!
       assert_equal ["boot_A"], restarter.calls.map { |c| c["phase"] }, "same-run unknown latest.json must NOT trigger restore"
       assert_equal "invalid_run", report.dig("evaluation", "status")
-      assert_equal "handed_off_to_deploy", report.dig("restore", "status")
+      assert_equal "failed", report.dig("restore", "status")
+      assert_equal "restore_failed", store.read_state["phase"]
+    end
+
+    # 5. Late same-run latest.json (unknown release) arriving after last poll before boot_A retry 2 -> single boot_A, no retry/restore
+    with_tmpdir do |dir|
+      clock = FakeClock.new(1000.0)
+      utc = FakeUtcClock.new
+      store = JitBench::Store.new(dir)
+      store.write_boot_beacon("boot_id" => "pre-rel1", "mode" => "normal", "active_jit" => "yjit", "release_id" => "rel-1")
+      cfg = JitBench::Config.new(
+        state_dir: dir, warmup_sec: "0s", duration_sec: "10s", order: "yjit,yjit",
+        restart_adapter: "puma", state_file: File.join(dir, "puma.state"),
+        release_id: "rel-1", original_jit: "yjit",
+        poll_interval_sec: 0.5, boot_timeout_sec: "1s", max_restart_attempts: 2
+      )
+      sleeps = 0
+      current_run_id = nil
+      restarter = FakeRestarter.new(on_restart: lambda { |assignment, _|
+        current_run_id = assignment["run_id"]
+      })
+      sleeper = lambda do |sec|
+        sleeps += 1
+        clock.advance(sec)
+        utc.advance(sec)
+        # On third sleep (just after the last poll before attempt 2), write late same-run unknown latest.json
+        if sleeps == 3 && current_run_id
+          store.write_snapshot(make_snapshot(
+            run_id: current_run_id, boot_id: "late-unknown", seq: 1, jit: "yjit",
+            release_id: "unknown", started_at: utc.call.iso8601(3), ended_at: utc.call.iso8601(3)
+          ))
+        end
+      end
+      report = JitBench::Coordinator.new(
+        config: cfg, store: store, restarter: restarter,
+        doctor: FakeDoctor.new(ok: true), clock: clock, utc_clock: utc,
+        sleeper: sleeper, output: StringIO.new, install_signals: false
+      ).run!
+
+      assert_equal ["boot_A"], restarter.calls.map { |c| c["phase"] }, "late same-run unknown latest.json must prevent boot_A retry and restore"
+      assert_equal "invalid_run", report.dig("evaluation", "status")
+      assert_equal "failed", report.dig("restore", "status")
+      assert_equal "restore_failed", store.read_state["phase"]
     end
   end
 

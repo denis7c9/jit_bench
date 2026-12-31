@@ -40,6 +40,7 @@ module JitBench
       @expected_original_jit = config.original_jit
       @restore_done = false
       @release_changed_to = nil
+      @release_unverified = false
       @cursor_seq = 0
       @pending_command = nil
     end
@@ -372,23 +373,18 @@ module JitBench
 
       while attempts < @config.max_restart_attempts
         check_abort!
-        check_boot_beacon_for_release_change!
+        check_boot_sources_for_release_change!
         attempts += 1
         @restarter.restart!(assignment: assignment, output: @output)
         deadline = @clock.call + @config.boot_timeout_sec
 
         while @clock.call <= deadline
           check_abort!
-          check_boot_beacon_for_release_change!
+          check_boot_sources_for_release_change!
 
           snap = @store.read_latest_snapshot
           # Check run_id FIRST so a stale latest.json from a previous run never triggers a false handoff.
           if snap && snap["run_id"] == @run_id
-            if release_mismatch_or_unverified?(@base_release_id, snap["release_id"])
-              @release_changed_to = snap["release_id"] || "unknown"
-              raise ReleaseChangedError, "release changed or unverified (#{@base_release_id} -> #{snap["release_id"].inspect}); handing off to deploy"
-            end
-
             if matching_boot_snapshot?(snap, expected_jit: expected_jit, exclude_boot_id: exclude_boot_id)
               if health_ok?
                 log("[JitBench] Verified boot_id=#{snap["boot_id"]} jit=#{snap["active_jit"].upcase} release=#{snap["release_id"]}")
@@ -542,8 +538,7 @@ module JitBench
           raise RuntimeError, "Unexpected JIT switch in #{label}: expected #{expected_jit}, got #{snap["active_jit"]}"
         end
         if release_mismatch_or_unverified?(@base_release_id, snap["release_id"])
-          @release_changed_to = snap["release_id"] || "unknown"
-          raise ReleaseChangedError, "release changed or unverified (#{@base_release_id} -> #{snap["release_id"].inspect}); handing off to deploy"
+          record_release_violation!(snap["release_id"])
         end
         if snap["stopped"] == true || snap["reason"] == "expired"
           raise RuntimeError, "Collector stopped/expired during #{label} (reason=#{snap["reason"]})"
@@ -557,8 +552,7 @@ module JitBench
       latest = @store.read_latest_snapshot
       if latest && latest["run_id"] == @run_id && latest["boot_id"] && latest["boot_id"] != boot_id
         if release_mismatch_or_unverified?(@base_release_id, latest["release_id"])
-          @release_changed_to = latest["release_id"] || "unknown"
-          raise ReleaseChangedError, "release changed or unverified (#{@base_release_id} -> #{latest["release_id"].inspect}); handing off to deploy"
+          record_release_violation!(latest["release_id"])
         end
         raise RuntimeError, "Unexpected VM restart detected during #{label} (expected boot_id=#{boot_id}, saw #{latest["boot_id"]})"
       end
@@ -581,13 +575,37 @@ module JitBench
       nil
     end
 
+    def check_boot_sources_for_release_change!
+      check_boot_beacon_for_release_change!
+      check_latest_snapshot_for_release_change!
+    end
+
+    def check_latest_snapshot_for_release_change!
+      snap = @store.read_latest_snapshot
+      return unless snap && snap["run_id"] == @run_id
+      return unless release_mismatch_or_unverified?(@base_release_id, snap["release_id"])
+
+      record_release_violation!(snap["release_id"])
+    end
+
     def check_boot_beacon_for_release_change!
       beacon = @store.read_boot_beacon
       return unless beacon
       return unless release_mismatch_or_unverified?(@base_release_id, beacon["release_id"])
 
-      @release_changed_to = beacon["release_id"] || "unknown"
-      raise ReleaseChangedError, "release changed or unverified (#{@base_release_id} -> #{beacon["release_id"].inspect}); handing off to deploy"
+      record_release_violation!(beacon["release_id"])
+    end
+
+    def record_release_violation!(actual_release)
+      if release_differs?(@base_release_id, actual_release)
+        @release_changed_to = actual_release
+        @release_unverified = false
+        raise ReleaseChangedError, "release changed (#{@base_release_id} -> #{actual_release}); handing off to deploy"
+      else
+        @release_changed_to = actual_release || "unknown"
+        @release_unverified = true
+        raise ReleaseChangedError, "release unverified (#{@base_release_id} -> #{actual_release.inspect}); stopping without restart"
+      end
     end
 
     def check_guardrails!(collected, label)
@@ -645,8 +663,15 @@ module JitBench
         return { "status" => "skipped", "details" => "no assignment was written before failure" }
       end
 
-      # Never restart a new release that deploy rolled out mid-run.
+      # Never restart a new or unverified release that appeared mid-run.
       if @release_changed_to
+        if @release_unverified
+          return {
+            "status" => "failed",
+            "attempts" => 0,
+            "error" => "release unverified (#{@base_release_id} -> #{@release_changed_to}); did not restart unverified VM"
+          }
+        end
         return {
           "status" => "handed_off_to_deploy",
           "details" => "release changed #{@base_release_id} -> #{@release_changed_to}; did not restart new release"
