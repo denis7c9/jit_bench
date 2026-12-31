@@ -1246,6 +1246,91 @@ class CoordinatorTest < Minitest::Test
     end
   end
 
+  def test_unknown_release_fails_closed_before_boot_a_during_snapshots_and_stops_restore_retries
+    # 1. Pre-run beacon with release_id="unknown" rejected before boot_A when expected release is known
+    with_tmpdir do |dir|
+      store = JitBench::Store.new(dir)
+      store.write_boot_beacon("boot_id" => "pre-unknown", "mode" => "normal", "active_jit" => "yjit", "release_id" => "unknown")
+      cfg = JitBench::Config.new(
+        state_dir: dir, restart_adapter: "puma", state_file: File.join(dir, "puma.state"),
+        release_id: "rel-1", original_jit: "yjit", order: "yjit,yjit"
+      )
+      restarter = FakeRestarter.new
+      err = assert_raises(JitBench::PreflightError) do
+        JitBench::Coordinator.new(
+          config: cfg, store: store, restarter: restarter,
+          doctor: FakeDoctor.new(ok: true), output: StringIO.new, install_signals: false
+        ).run!
+      end
+      assert_match(/does not match expected release/, err.message)
+      assert_empty restarter.calls
+      assert_nil store.read_assignment
+    end
+
+    # 2. Experiment snapshot with release_id="unknown" stops immediately; restore stops after 1 unverified VM (no retry loop)
+    with_tmpdir do |dir|
+      clock = FakeClock.new(1000.0)
+      utc = FakeUtcClock.new
+      store = JitBench::Store.new(dir)
+      cfg = JitBench::Config.new(
+        state_dir: dir, warmup_sec: "0s", duration_sec: "10s", order: "yjit,zjit",
+        restart_adapter: "puma", state_file: File.join(dir, "puma.state"),
+        release_id: "rel-1", original_jit: "yjit",
+        poll_interval_sec: 2.0, boot_timeout_sec: "5s", command_timeout_sec: "2s", max_restart_attempts: 3
+      )
+      restarter = FakeRestarter.new(on_restart: lambda { |assignment, _|
+        if assignment["phase"] == "restore"
+          store.write_boot_beacon("boot_id" => "boot-restored-unknown", "mode" => "normal", "active_jit" => "yjit", "release_id" => "unknown")
+        else
+          vm = SimVM.new(store: store, run_id: assignment["run_id"], boot_id: "b-unknown", jit: "yjit", utc_clock: utc, release_id: "unknown")
+          vm.emit_boot!
+        end
+      })
+      report = JitBench::Coordinator.new(
+        config: cfg, store: store, restarter: restarter,
+        doctor: FakeDoctor.new(ok: true), clock: clock, utc_clock: utc,
+        sleeper: ->(sec) { clock.advance(sec); utc.advance(sec) },
+        output: StringIO.new, install_signals: false
+      ).run!
+
+      assert_equal ["boot_A"], restarter.calls.map { |c| c["phase"] }, "must NOT run boot_B or restart unverified unknown release"
+      assert_equal "invalid_run", report.dig("evaluation", "status")
+      assert_equal "handed_off_to_deploy", report.dig("restore", "status")
+    end
+
+    # 3. Restore VM reporting release_id="unknown" stops after 1 attempt (never loops max_restart_attempts)
+    with_tmpdir do |dir|
+      clock = FakeClock.new(1000.0)
+      utc = FakeUtcClock.new
+      store = JitBench::Store.new(dir)
+      cfg = JitBench::Config.new(
+        state_dir: dir, warmup_sec: "0s", duration_sec: "10s", order: "yjit,yjit",
+        restart_adapter: "puma", state_file: File.join(dir, "puma.state"),
+        release_id: "rel-1", original_jit: "yjit",
+        poll_interval_sec: 2.0, boot_timeout_sec: "5s", command_timeout_sec: "2s", max_restart_attempts: 3
+      )
+      restarter = FakeRestarter.new(on_restart: lambda { |assignment, _|
+        if assignment["phase"] == "restore"
+          store.write_boot_beacon("boot_id" => "boot-restored-unknown", "mode" => "normal", "active_jit" => "yjit", "release_id" => "unknown")
+        else
+          vm = SimVM.new(store: store, run_id: assignment["run_id"], boot_id: "b-1", jit: "yjit", utc_clock: utc, release_id: "rel-1")
+          vm.emit_boot!
+          store.write_abort("run_id" => assignment["run_id"], "reason" => "stop")
+        end
+      })
+      report = JitBench::Coordinator.new(
+        config: cfg, store: store, restarter: restarter,
+        doctor: FakeDoctor.new(ok: true), clock: clock, utc_clock: utc,
+        sleeper: ->(sec) { clock.advance(sec); utc.advance(sec) },
+        output: StringIO.new, install_signals: false
+      ).run!
+
+      assert_equal %w[boot_A restore], restarter.calls.map { |c| c["phase"] }
+      assert_equal "failed", report.dig("restore", "status")
+      assert_equal 1, report.dig("restore", "attempts")
+    end
+  end
+
   def test_failed_preflight_stops_before_writing_assignment
     with_tmpdir do |dir|
       store = JitBench::Store.new(dir)

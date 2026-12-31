@@ -60,8 +60,8 @@ module JitBench
           return nil if now >= expires
         end
 
-        if assignment["release_id"] && assignment["release_id"] != "unknown" && current_release_id != "unknown"
-          return nil if assignment["release_id"] != current_release_id
+        if assignment["release_id"] && assignment["release_id"] != "unknown"
+          return nil unless current_release_id == assignment["release_id"]
         end
 
         assignment

@@ -124,6 +124,9 @@ class RailtieTest < Minitest::Test
       )
       assert_nil JitBench::RailsIntegration.load_valid_assignment(store: store, current_release_id: "rel-1", now: now)
 
+      # Unknown current release must be rejected when assignment expects a known release
+      assert_nil JitBench::RailsIntegration.load_valid_assignment(store: store, current_release_id: "unknown", now: now)
+
       # Valid
       store.write_assignment(
         "run_id" => "r1",

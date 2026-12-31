@@ -118,9 +118,9 @@ module JitBench
         @pre_run_boot_id = pre_beacon&.dig("boot_id")
 
         # Fail closed BEFORE any assignment write or restart if the live beacon
-        # already runs a different release than requested.
-        if pre_beacon && pre_beacon["release_id"] && release_differs?(@base_release_id, pre_beacon["release_id"])
-          raise PreflightError, "Live boot.json release (#{pre_beacon["release_id"]}) does not match expected release (#{@base_release_id}); refusing to start"
+        # has a missing, unknown, or different release than expected.
+        if pre_beacon && release_mismatch_or_unverified?(@base_release_id, pre_beacon["release_id"])
+          raise PreflightError, "Live boot.json release (#{pre_beacon["release_id"].inspect}) does not match expected release (#{@base_release_id}); refusing to start"
         end
 
         capture_initial_original_jit!(pre_beacon)
@@ -387,9 +387,9 @@ module JitBench
           snap = @store.read_latest_snapshot
           # Check run_id FIRST so a stale latest.json from a previous run never triggers a false handoff.
           if snap && snap["run_id"] == @run_id
-            if snap["release_id"] && release_differs?(@base_release_id, snap["release_id"])
-              @release_changed_to = snap["release_id"]
-              raise ReleaseChangedError, "release changed (#{@base_release_id} -> #{snap["release_id"]}); handing off to deploy"
+            if release_mismatch_or_unverified?(@base_release_id, snap["release_id"])
+              @release_changed_to = snap["release_id"] || "unknown"
+              raise ReleaseChangedError, "release changed or unverified (#{@base_release_id} -> #{snap["release_id"].inspect}); handing off to deploy"
             end
 
             if matching_boot_snapshot?(snap, expected_jit: expected_jit, exclude_boot_id: exclude_boot_id)
@@ -544,9 +544,9 @@ module JitBench
         if snap["active_jit"] != expected_jit
           raise RuntimeError, "Unexpected JIT switch in #{label}: expected #{expected_jit}, got #{snap["active_jit"]}"
         end
-        if snap["release_id"] && release_differs?(@base_release_id, snap["release_id"])
-          @release_changed_to = snap["release_id"]
-          raise ReleaseChangedError, "release changed (#{@base_release_id} -> #{snap["release_id"]}); handing off to deploy"
+        if release_mismatch_or_unverified?(@base_release_id, snap["release_id"])
+          @release_changed_to = snap["release_id"] || "unknown"
+          raise ReleaseChangedError, "release changed or unverified (#{@base_release_id} -> #{snap["release_id"].inspect}); handing off to deploy"
         end
         if snap["stopped"] == true || snap["reason"] == "expired"
           raise RuntimeError, "Collector stopped/expired during #{label} (reason=#{snap["reason"]})"
@@ -586,11 +586,11 @@ module JitBench
 
     def check_boot_beacon_for_release_change!
       beacon = @store.read_boot_beacon
-      return unless beacon && beacon["release_id"]
-      return unless release_differs?(@base_release_id, beacon["release_id"])
+      return unless beacon
+      return unless release_mismatch_or_unverified?(@base_release_id, beacon["release_id"])
 
-      @release_changed_to = beacon["release_id"]
-      raise ReleaseChangedError, "release changed (#{@base_release_id} -> #{beacon["release_id"]}); handing off to deploy"
+      @release_changed_to = beacon["release_id"] || "unknown"
+      raise ReleaseChangedError, "release changed or unverified (#{@base_release_id} -> #{beacon["release_id"].inspect}); handing off to deploy"
     end
 
     def check_guardrails!(collected, label)
@@ -707,9 +707,9 @@ module JitBench
       attempts = 0
 
       while attempts < max_attempts
-        # Recheck boot beacon BEFORE every restart retry so a new release is never restarted.
+        # Recheck boot beacon BEFORE every restart retry so a new or unverified release is never restarted.
         pre_beacon = @store.read_boot_beacon
-        if pre_beacon && pre_beacon["release_id"] && release_differs?(expected_release, pre_beacon["release_id"])
+        if pre_beacon && release_differs?(expected_release, pre_beacon["release_id"])
           return {
             "status" => "handed_off_to_deploy",
             "details" => "release changed #{expected_release} -> #{pre_beacon["release_id"]} before restore retry; did not restart new release"
@@ -725,10 +725,19 @@ module JitBench
 
           while @clock.call <= deadline
             beacon = @store.read_boot_beacon
-            if beacon && beacon["release_id"] && release_differs?(expected_release, beacon["release_id"])
+            if beacon && release_differs?(expected_release, beacon["release_id"])
               return {
                 "status" => "handed_off_to_deploy",
                 "details" => "release changed #{expected_release} -> #{beacon["release_id"]} during restore; did not restart new release"
+              }
+            end
+
+            if beacon && beacon["boot_id"] && !exclude_boot_ids&.include?(beacon["boot_id"]) && release_unverified?(expected_release, beacon["release_id"])
+              log("[JitBench] ERROR: Restored VM reported unknown/missing release_id (expected #{expected_release}); stopping retries.")
+              return {
+                "status" => "failed",
+                "attempts" => attempts_offset + attempts,
+                "error" => "new VM reported unknown/missing release_id (expected #{expected_release}); stopped restore retries"
               }
             end
 
@@ -775,6 +784,16 @@ module JitBench
       return false if expected == "unknown" || actual == "unknown"
 
       expected != actual
+    end
+
+    def release_unverified?(expected, actual)
+      return false if expected.nil? || expected == "unknown"
+
+      actual.nil? || actual.to_s.empty? || actual == "unknown"
+    end
+
+    def release_mismatch_or_unverified?(expected, actual)
+      release_differs?(expected, actual) || release_unverified?(expected, actual)
     end
 
     def build_report(restore_info)
