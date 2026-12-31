@@ -8,6 +8,8 @@ module JitBench
   class CorruptStateError < Error; end
   class RestartError < Error; end
   class BootTimeoutError < Error; end
+  class BoundaryTimeoutError < Error; end
+  class ReleaseChangedError < Error; end
   class RestoreError < Error; end
   class AbortedError < Error; end
 end

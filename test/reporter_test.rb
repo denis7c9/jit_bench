@@ -76,6 +76,20 @@ class ReporterTest < Minitest::Test
     assert_match(/still warming up/, res_warm["reasons"].join("; "))
   end
 
+  def test_inconclusive_when_sampled_histogram_count_below_min_events
+    a_snap = make_snapshot(run_id: "r1", boot_id: "b-y", seq: 1, jit: "yjit", requests: 5000, sampled: 1, duration_sec: 500.0, p_ms: 60.0)
+    b_snap = make_snapshot(run_id: "r1", boot_id: "b-z", seq: 1, jit: "zjit", requests: 5000, sampled: 1, duration_sec: 500.0, p_ms: 40.0)
+    a = { "jit" => "yjit", "measured" => JitBench::Reporter.aggregate_snapshots([a_snap]) }
+    b = { "jit" => "zjit", "measured" => JitBench::Reporter.aggregate_snapshots([b_snap]) }
+
+    res = JitBench::Reporter.evaluate(phase_a: a, phase_b: b)
+    assert_equal "inconclusive", res["status"]
+    assert_nil res["winner"]
+    assert_match(/sampled histogram observations 1 < 5000/, res["reasons"].join("; "))
+    # Full traffic RPS remains intact
+    assert_in_delta 10.0, a["measured"]["rps"], 0.01
+  end
+
   def test_aborted_and_invalid_run_and_format_lines
     a = build_phase(jit: "yjit", p_ms: 64.0, rss_mib: 612.0)
     b = build_phase(jit: "zjit", p_ms: 59.0, rss_mib: 680.0)

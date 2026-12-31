@@ -32,6 +32,7 @@ bundle exec jit_bench doctor
 bundle exec jit_bench run --mode standard --restart puma --state-file tmp/pids/puma.state
 bundle exec jit_bench status
 bundle exec jit_bench abort
+bundle exec jit_bench recover --restart puma --state-file tmp/pids/puma.state
 bundle exec jit_bench report --last
 ```
 
@@ -55,21 +56,25 @@ bundle exec jit_bench run --order yjit,yjit --mode quick # A/A variance baseline
 
 ### Useful Flags
 
-- `--state-dir DIR`: isolated state directory outside rotating release paths (default: `tmp/jit_bench`).
-- `--state-file PATH`: Puma state file (required with `--restart puma`; uses `pumactl -S <path> restart`).
-- `--health-url URL`: HTTP health check endpoint verified after boot and during measurement windows.
-- `--sample RATE`: histogram sampling rate (e.g. `10%`, `100%`, `0.1`). Request and error counts always remain 100% exact.
-- `--log-file PATH`: append `[JitBench]` log lines to a file.
-- `--max-rss-mib N`, `--max-error-pct N`, `--max-p95-ms N`: safety guardrails that abort and trigger restore.
+- `--state-dir DIR`: isolated state directory outside rotating release paths. Unified resolution priority across Rails and all CLI commands: explicit `--state-dir`, then `JIT_BENCH_STATE_DIR`, then `<app_root>/tmp/jit_bench`.
+- `--state-file PATH`: Puma state file (required with `--restart puma`; uses `pumactl -S <path> restart` directly via argv with hard wall-clock timeouts).
+- `--health-url URL`: HTTP health check endpoint verified after boot, during measurement windows (including before the first snapshot), and during restore.
+- `--sample RATE`: histogram sampling rate (e.g. `10%`, `100%`, `0.1`). Request and error counts remain 100% exact; minimum observation threshold (`min_events`) applies to actual histogram observations (`sampled`).
+- `--command-timeout DUR`: timeout waiting for boundary flush `command_id` acknowledgment (default: `30s`).
+- `--heartbeat-timeout DUR`: max age between snapshots before marking the run invalid (default: `max(3 * flush_interval, 180s)`).
+- `--min-coverage RATIO`: minimum fraction of the measurement window covered by snapshot durations (default: `0.90`).
+- `--original-jit JIT`: expected JIT after restore (`yjit`, `zjit`, or `none`); auto-captured from `boot.json` if present before the run.
+- `--log-file PATH`: append `[JitBench]` log lines to a file (write errors are swallowed so restore still runs).
+- `--max-rss-mib N`, `--max-error-pct N`, `--max-p95-ms N`: safety guardrails that abort and trigger restore. Histogram overflow counts as exceeding `max_p95_ms`.
 - `--dry-run`: print schedule, planned restarts, target instance, and stop conditions without modifying state.
 
 ## How It Works
 
 1. **Preflight (`doctor` / `run`):** spawns two isolated child VMs with the same Ruby binary and environment to verify no JIT is pre-enabled and that each target JIT activates cleanly. Also checks conflicting `RUBYOPT` flags, writable state dir, Puma state file, health URL, and release ID.
-2. **Rails integration (`JitBench::Railtie`):** when `JIT_BENCH_ENABLED=1` and a valid, non-expired, release-matching `assignment.json` exists, disables Rails' automatic `config.yjit` / `config.zjit` before boot, activates the assigned JIT, verifies `enabled?`, and starts a single background flush thread.
-3. **Minimal-overhead collector:** one `ActiveSupport::Notifications.monotonic_subscribe("process_action.action_controller")` subscription updates integer counters and a fixed logarithmic histogram (<= 1% relative error, `0.1ms`–`60_000ms`, explicit overflow tracking, max 64 `Controller#action` keys + `other`). Never stores URLs, params, headers, exception messages, or user IDs.
-4. **Atomic state machine:** single coordinator guarded by `flock` moves through `preflight → boot_A → warmup_A → measure_A → boot_B → warmup_B → measure_B → restore → done`. Every JSON write uses temp-file + `fsync` + `rename`.
-5. **Restore:** clears `assignment.json`, restarts the app (in `puma` mode), verifies health, and reports `restore=ok` / `restore=failed` / `restore=manual_pending` independently of the experiment outcome. Never auto-edits app config.
+2. **Rails integration (`JitBench::Railtie`):** activates only when `JIT_BENCH_ENABLED=1` in an actual target web process (`puma` excluding `pumactl`, `rackup`, `Rails::Server`, or `rails s`/`server`; background workers such as Sidekiq, GoodJob, Solid Queue, Resque, rake, runner, and console are rejected even if env vars are inherited). On every eligible boot it writes a lightweight `boot.json` beacon (no subscription or thread when outside an experiment). When a valid, non-expired, release-matching `assignment.json` exists, it disables Rails' automatic `config.yjit` / `config.zjit` before boot, activates the assigned JIT, verifies `enabled?`, and starts a single background flush thread.
+3. **Minimal-overhead collector:** one `ActiveSupport::Notifications.monotonic_subscribe("process_action.action_controller")` subscription updates integer counters and a fixed logarithmic histogram (`<= 1%` relative error, `0.1ms`–`60_000ms`, explicit overflow tracking distinguished from empty data, max 64 `Controller#action` keys + `other`). Never stores URLs, params, headers, exception messages, or user IDs.
+4. **Atomic state machine & strict window boundaries:** single coordinator guarded by `flock` moves through `preflight → boot_A → warmup_A → measure_A → boot_B → warmup_B → measure_B → restore → done`. Every JSON write uses temp-file + `fsync` + `rename`. Each phase boundary issues a `flush` command and waits for the matching `command_id` snapshot (never overwriting an unacknowledged command). Incremental polling reads only snapshot files with `seq > cursor` and enforces contiguous `seq`, heartbeat freshness, non-stopped/non-expired snapshots, and window time coverage. `INT`/`TERM` trigger graceful abort and restore.
+5. **Release-aware recovery & verified restore:** if a new release appears (via snapshot or `boot.json`, even if the new VM rejected `assignment.json`), JitBench stops immediately, clears only its own `assignment.json`/`command.json`, does **not** restart the new release, and reports `restore=handed_off_to_deploy`. Otherwise restore clears `assignment.json`, restarts via the configured adapter with bounded timeouts, and marks `restore=ok` only after observing a **new `boot_id`** in `boot.json` with `mode=normal`, matching `active_jit` and `release_id`, and passing health check (else exits non-zero with code `4`). Crash recovery runs automatically under lock before any subsequent run (or explicitly via `jit_bench recover`) with persisted `restore_attempts` so crashes cannot loop restarts. Never auto-edits app config.
 
 ## Example Summary Output
 

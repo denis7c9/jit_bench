@@ -121,13 +121,16 @@ module JitBench
       b = phase_b.fetch("measured")
       inconclusive_reasons = []
 
-      # Minimum measured events check
+      # Minimum histogram observations (sampled count) required for p95 comparison.
+      # RPS and error rates remain based on full request/error counts.
       min_events = th[:min_events].to_i
-      if a["requests"].to_i < min_events
-        inconclusive_reasons << "phase A (#{phase_a["jit"]}) measured events #{a["requests"]} < #{min_events}"
+      sampled_a = a.key?("sampled") ? a["sampled"].to_i : a.dig("histogram", "count").to_i
+      sampled_b = b.key?("sampled") ? b["sampled"].to_i : b.dig("histogram", "count").to_i
+      if sampled_a < min_events
+        inconclusive_reasons << "phase A (#{phase_a["jit"]}) sampled histogram observations #{sampled_a} < #{min_events}"
       end
-      if b["requests"].to_i < min_events
-        inconclusive_reasons << "phase B (#{phase_b["jit"]}) measured events #{b["requests"]} < #{min_events}"
+      if sampled_b < min_events
+        inconclusive_reasons << "phase B (#{phase_b["jit"]}) sampled histogram observations #{sampled_b} < #{min_events}"
       end
 
       # RPS drift check relative to A

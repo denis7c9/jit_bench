@@ -44,4 +44,13 @@ class ConfigTest < Minitest::Test
     assert_raises(JitBench::ConfigError) { JitBench::Config.new(sample_rate: "0%") }
     assert_raises(JitBench::ConfigError) { JitBench::Config.new(sample_rate: "150%") }
   end
+
+  def test_unified_state_dir_priority
+    env = { "JIT_BENCH_STATE_DIR" => "/var/lib/app/jit_bench" }
+    assert_equal "/tmp/explicit", JitBench::Config.resolve_state_dir(explicit: "/tmp/explicit", env: env, app_root: "/app")
+    assert_equal "/var/lib/app/jit_bench", JitBench::Config.resolve_state_dir(explicit: nil, env: env, app_root: "/app")
+    assert_equal "/app/tmp/jit_bench", JitBench::Config.resolve_state_dir(explicit: nil, env: {}, app_root: "/app")
+    assert_equal "/var/lib/app/jit_bench", JitBench::RailsIntegration.state_dir(env: env, app_root: "/app")
+    assert_equal "/var/lib/app/jit_bench", JitBench::Config.new(env: env, app_root: "/app").state_dir
+  end
 end

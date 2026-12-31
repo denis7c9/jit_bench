@@ -36,13 +36,34 @@ module JitBench
     attr_accessor :state_dir, :log_file, :mode, :warmup_sec, :duration_sec,
                   :order, :restart_adapter, :state_file, :health_url,
                   :sample_rate, :flush_interval_sec, :poll_interval_sec,
-                  :boot_timeout_sec, :max_restart_attempts, :assignment_ttl_sec,
+                  :boot_timeout_sec, :command_timeout_sec, :heartbeat_timeout_sec,
+                  :min_coverage_ratio, :max_restart_attempts, :assignment_ttl_sec,
                   :max_rss_mib, :max_error_pct, :max_p95_ms,
                   :excluded_actions, :excluded_paths, :thresholds,
                   :ruby_bin, :release_id, :original_jit, :dry_run, :assume_yes
 
+    # Single source of truth for state_dir priority across CLI and Railtie:
+    #   1. explicit flag (--state-dir)
+    #   2. JIT_BENCH_STATE_DIR environment variable
+    #   3. <app_root>/tmp/jit_bench
+    def self.resolve_state_dir(explicit: nil, env: ENV, app_root: nil)
+      if explicit && !explicit.to_s.strip.empty?
+        return File.expand_path(explicit.to_s.strip)
+      end
+
+      env_dir = env["JIT_BENCH_STATE_DIR"].to_s.strip
+      return File.expand_path(env_dir) unless env_dir.empty?
+
+      root = app_root || (defined?(::Rails) && ::Rails.respond_to?(:root) && ::Rails.root ? ::Rails.root.to_s : Dir.pwd)
+      File.expand_path(File.join(root, "tmp", "jit_bench"))
+    end
+
     def initialize(attrs = {})
-      @state_dir = File.expand_path(attrs.fetch(:state_dir, "tmp/jit_bench"))
+      @state_dir = self.class.resolve_state_dir(
+        explicit: attrs[:state_dir],
+        env: attrs.fetch(:env, ENV),
+        app_root: attrs[:app_root]
+      )
       @log_file = attrs[:log_file]
       @mode = attrs.fetch(:mode, "standard").to_s
       preset = PRESETS.fetch(@mode) { raise ConfigError, "Unknown mode '#{@mode}' (expected: #{PRESETS.keys.join(", ")})" }
@@ -57,6 +78,9 @@ module JitBench
       @flush_interval_sec = attrs.fetch(:flush_interval_sec, 60.0).to_f
       @poll_interval_sec = attrs.fetch(:poll_interval_sec, 5.0).to_f
       @boot_timeout_sec = attrs.key?(:boot_timeout_sec) && !attrs[:boot_timeout_sec].nil? ? parse_duration(attrs[:boot_timeout_sec], allow_zero: false) : 120
+      @command_timeout_sec = attrs.key?(:command_timeout_sec) && !attrs[:command_timeout_sec].nil? ? parse_duration(attrs[:command_timeout_sec], allow_zero: false) : 30
+      @heartbeat_timeout_sec = attrs.key?(:heartbeat_timeout_sec) && !attrs[:heartbeat_timeout_sec].nil? ? parse_duration(attrs[:heartbeat_timeout_sec], allow_zero: false) : [@flush_interval_sec * 3, 180].max.to_i
+      @min_coverage_ratio = attrs.fetch(:min_coverage_ratio, 0.90).to_f
       @max_restart_attempts = attrs.fetch(:max_restart_attempts, 3).to_i
       @assignment_ttl_sec = attrs[:assignment_ttl_sec]
       @max_rss_mib = attrs[:max_rss_mib]&.to_f
@@ -67,7 +91,7 @@ module JitBench
       @thresholds = DEFAULT_THRESHOLDS.merge((attrs[:thresholds] || {}).transform_keys(&:to_sym))
       @ruby_bin = attrs.fetch(:ruby_bin, RbConfig.ruby)
       @release_id = attrs[:release_id]
-      @original_jit = attrs[:original_jit]
+      @original_jit = attrs[:original_jit]&.to_s&.downcase
       @dry_run = !!attrs.fetch(:dry_run, false)
       @assume_yes = !!attrs.fetch(:assume_yes, false)
 
@@ -83,10 +107,17 @@ module JitBench
         raise ConfigError, "--state-file is required when --restart puma is used"
       end
 
+      if @original_jit && !%w[yjit zjit none].include?(@original_jit)
+        raise ConfigError, "Invalid --original-jit '#{@original_jit}' (expected: yjit, zjit, or none)"
+      end
+
       raise ConfigError, "warmup must be >= 0 seconds" if @warmup_sec.negative?
       raise ConfigError, "duration must be > 0 seconds" if @duration_sec <= 0
       raise ConfigError, "flush_interval_sec must be > 0" if @flush_interval_sec <= 0
       raise ConfigError, "poll_interval_sec must be > 0" if @poll_interval_sec <= 0
+      raise ConfigError, "command_timeout_sec must be > 0" if @command_timeout_sec <= 0
+      raise ConfigError, "heartbeat_timeout_sec must be > 0" if @heartbeat_timeout_sec <= 0
+      raise ConfigError, "min_coverage_ratio must be in (0, 1]" if @min_coverage_ratio <= 0.0 || @min_coverage_ratio > 1.0
       raise ConfigError, "max_restart_attempts must be >= 1" if @max_restart_attempts < 1
       raise ConfigError, "max_rss_mib must be > 0" if @max_rss_mib && @max_rss_mib <= 0
       raise ConfigError, "max_error_pct must be between 0 and 100" if @max_error_pct && (@max_error_pct.negative? || @max_error_pct > 100)
@@ -105,7 +136,7 @@ module JitBench
     end
 
     def planned_restarts
-      @restart_adapter == "puma" ? 3 : 3
+      3
     end
 
     def to_h
@@ -123,10 +154,14 @@ module JitBench
         "flush_interval_sec" => @flush_interval_sec,
         "poll_interval_sec" => @poll_interval_sec,
         "boot_timeout_sec" => @boot_timeout_sec,
+        "command_timeout_sec" => @command_timeout_sec,
+        "heartbeat_timeout_sec" => @heartbeat_timeout_sec,
+        "min_coverage_ratio" => @min_coverage_ratio,
         "max_restart_attempts" => @max_restart_attempts,
         "max_rss_mib" => @max_rss_mib,
         "max_error_pct" => @max_error_pct,
         "max_p95_ms" => @max_p95_ms,
+        "original_jit" => @original_jit,
         "excluded_actions" => @excluded_actions,
         "excluded_paths" => @excluded_paths,
         "thresholds" => @thresholds.transform_keys(&:to_s)
@@ -179,8 +214,7 @@ module JitBench
 
       str = value.to_s.strip
       if str.end_with?("%")
-        num = Float(str.delete_suffix("%"))
-        num / 100.0
+        Float(str.delete_suffix("%")) / 100.0
       else
         Float(str)
       end

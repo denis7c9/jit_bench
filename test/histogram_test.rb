@@ -25,7 +25,21 @@ class HistogramTest < Minitest::Test
     assert_equal 10, hist.overflow
     assert_in_delta 10.0, hist.percentile(50), 0.2
     assert_nil hist.percentile(95)
+    assert_equal :overflow, hist.percentile_result(95)
     assert_nil hist.percentile(99)
+    assert_equal :overflow, hist.percentile_result(99)
+    assert_equal true, hist.summary["p95_overflow"]
+  end
+
+  def test_empty_distinguished_from_overflow
+    empty = JitBench::Histogram.new
+    assert_equal :empty, empty.percentile_result(95)
+    assert_equal false, empty.summary["p95_overflow"]
+
+    over = JitBench::Histogram.new
+    100.times { over.record(90_000.0) }
+    assert_equal :overflow, over.percentile_result(95)
+    assert_equal true, over.summary["p95_overflow"]
   end
 
   def test_underflow_clamps_to_min_value

@@ -63,4 +63,45 @@ class CLITest < Minitest::Test
       assert_includes [0, 1], code
     end
   end
+
+  def test_cli_commands_honor_jit_bench_state_dir_env
+    with_tmpdir do |dir|
+      store = JitBench::Store.new(dir)
+      store.write_state("run_id" => "env-run", "phase" => "measure_A", "expected_jit" => "yjit")
+      prev = ENV["JIT_BENCH_STATE_DIR"]
+      ENV["JIT_BENCH_STATE_DIR"] = dir
+
+      out = StringIO.new
+      assert_equal 0, JitBench::CLI.new(["status"], stdout: out, stderr: StringIO.new).start
+      assert_match(/run_id: env-run/, out.string)
+
+      abort_out = StringIO.new
+      assert_equal 0, JitBench::CLI.new(["abort", "--reason", "env test"], stdout: abort_out, stderr: StringIO.new).start
+      assert_equal "env test", store.read_abort["reason"]
+    ensure
+      ENV["JIT_BENCH_STATE_DIR"] = prev
+    end
+  end
+
+  def test_recover_returns_exit_code_4_when_restore_fails
+    with_tmpdir do |dir|
+      store = JitBench::Store.new(dir)
+      store.write_state(
+        "run_id" => "r-fail",
+        "phase" => "boot_A",
+        "release_id" => "rel-1",
+        "restore_attempts" => 3
+      )
+      store.write_assignment("run_id" => "r-fail", "expected_jit" => "yjit", "release_id" => "rel-1")
+
+      out = StringIO.new
+      code = JitBench::CLI.new(
+        ["recover", "--state-dir", dir, "--restart", "puma", "--state-file", File.join(dir, "puma.state"), "--release", "rel-1"],
+        stdout: out,
+        stderr: StringIO.new
+      ).start
+      assert_equal 4, code
+      assert_match(/recovery status=failed/, out.string)
+    end
+  end
 end

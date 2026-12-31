@@ -50,6 +50,47 @@ class StoreTest < Minitest::Test
 
       seqs = store.read_snapshots_for(run_id: "r1", boot_id: "b1").map { |s| s["seq"] }
       assert_equal [1, 2, 10], seqs
+
+      after = store.read_snapshots_after(run_id: "r1", boot_id: "b1", after_seq: 2).map { |s| s["seq"] }
+      assert_equal [10], after
+    end
+  end
+
+  def test_clear_owned_assignment_and_command_respect_run_id
+    with_tmpdir do |dir|
+      store = JitBench::Store.new(dir)
+      store.write_assignment("run_id" => "other-run", "expected_jit" => "yjit")
+      store.write_command("run_id" => "other-run", "command_id" => "c1", "action" => "flush")
+
+      refute store.clear_assignment!(run_id: "my-run")
+      refute store.clear_command!(run_id: "my-run")
+      assert_equal "other-run", store.read_assignment["run_id"]
+      assert_equal "other-run", store.read_command["run_id"]
+
+      assert store.clear_assignment!(run_id: "other-run")
+      assert store.clear_command!(run_id: "other-run")
+      assert_nil store.read_assignment
+      assert_nil store.read_command
+    end
+  end
+
+  def test_read_snapshots_after_skips_parsing_old_history
+    with_tmpdir do |dir|
+      store = JitBench::Store.new(dir)
+      (1..20).each do |seq|
+        store.write_snapshot("run_id" => "r1", "boot_id" => "b1", "seq" => seq)
+      end
+
+      reads = 0
+      orig_read = store.method(:read_json)
+      store.define_singleton_method(:read_json) do |path, **kwargs|
+        reads += 1
+        orig_read.call(path, **kwargs)
+      end
+
+      new_snaps = store.read_snapshots_after(run_id: "r1", boot_id: "b1", after_seq: 19)
+      assert_equal [20], new_snaps.map { |s| s["seq"] }
+      assert_equal 1, reads
     end
   end
 end

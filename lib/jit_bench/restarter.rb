@@ -1,7 +1,5 @@
 # frozen_string_literal: true
 
-require "open3"
-
 module JitBench
   module Restarter
     class Base
@@ -29,16 +27,23 @@ module JitBench
         end
         output.flush if output.respond_to?(:flush)
         true
+      rescue SystemCallError, IOError
+        true
       end
     end
 
-    # Full VM replacement via `pumactl -S <state-file> restart`.
+    # Full VM replacement via `pumactl -S <state-file> restart` with hard
+    # wall-clock timeouts and no shell interpolation.
     class Puma < Base
-      attr_reader :state_file, :pumactl_bin
+      attr_reader :state_file, :pumactl_bin, :status_timeout_sec, :restart_timeout_sec
 
-      def initialize(state_file:, pumactl_bin: "pumactl", runner: Open3.method(:capture3))
+      def initialize(state_file:, pumactl_bin: "pumactl",
+                     status_timeout_sec: 10, restart_timeout_sec: 30,
+                     runner: Subprocess.method(:run))
         @state_file = File.expand_path(state_file)
         @pumactl_bin = pumactl_bin
+        @status_timeout_sec = status_timeout_sec
+        @restart_timeout_sec = restart_timeout_sec
         @runner = runner
       end
 
@@ -53,8 +58,15 @@ module JitBench
           return { "ok" => false, "error" => "Puma state file is not readable: #{@state_file}" }
         end
 
-        stdout, stderr, status = @runner.call(@pumactl_bin, "-S", @state_file, "status")
-        if status.success?
+        stdout, stderr, status, timed_out = @runner.call(
+          nil, @pumactl_bin, "-S", @state_file, "status",
+          timeout_sec: @status_timeout_sec
+        )
+        if timed_out
+          return { "ok" => false, "error" => "pumactl status timed out after #{@status_timeout_sec}s" }
+        end
+
+        if status&.success?
           { "ok" => true, "details" => stdout.strip }
         else
           { "ok" => false, "error" => "pumactl status failed: #{(stderr.empty? ? stdout : stderr).strip}" }
@@ -66,14 +78,25 @@ module JitBench
       end
 
       def restart!(assignment:, output: $stdout)
-        stdout, stderr, status = @runner.call(@pumactl_bin, "-S", @state_file, "restart")
-        unless status.success?
+        stdout, stderr, status, timed_out = @runner.call(
+          nil, @pumactl_bin, "-S", @state_file, "restart",
+          timeout_sec: @restart_timeout_sec
+        )
+        if timed_out
+          raise RestartError, "pumactl restart timed out after #{@restart_timeout_sec}s for phase=#{assignment["phase"]}"
+        end
+
+        unless status&.success?
           msg = (stderr.empty? ? stdout : stderr).strip
           raise RestartError, "pumactl restart failed for phase=#{assignment["phase"]}: #{msg}"
         end
 
-        output.puts "[JitBench] Requested Puma restart for phase=#{assignment["phase"]} expected_jit=#{assignment["expected_jit"]}"
-        output.flush if output.respond_to?(:flush)
+        begin
+          output.puts "[JitBench] Requested Puma restart for phase=#{assignment["phase"]} expected_jit=#{assignment["expected_jit"]}"
+          output.flush if output.respond_to?(:flush)
+        rescue SystemCallError, IOError
+          nil
+        end
         true
       rescue Errno::ENOENT => e
         raise RestartError, "pumactl executable not found (#{@pumactl_bin}): #{e.message}"

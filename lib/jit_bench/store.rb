@@ -28,6 +28,7 @@ module JitBench
     def assignment_path = File.join(@dir, "assignment.json")
     def command_path = File.join(@dir, "command.json")
     def abort_path = File.join(@dir, "abort.json")
+    def boot_beacon_path = File.join(@dir, "boot.json")
     def snapshots_dir = File.join(@dir, "snapshots")
     def latest_snapshot_path = File.join(snapshots_dir, "latest.json")
     def reports_dir = File.join(@dir, "reports")
@@ -101,15 +102,17 @@ module JitBench
 
     def write_assignment(data) = write_json_atomic(assignment_path, data)
 
-    def clear_assignment!
-      File.delete(assignment_path) if File.exist?(assignment_path)
+    # Removes assignment.json only if run_id is nil or matches the current file's run_id.
+    def clear_assignment!(run_id: nil)
+      clear_owned_file!(assignment_path, run_id: run_id)
     end
 
     def read_command = read_json(command_path, allow_missing: :ignore_corrupt)
     def write_command(data) = write_json_atomic(command_path, data)
 
-    def clear_command!
-      File.delete(command_path) if File.exist?(command_path)
+    # Removes command.json only if run_id is nil or matches (and command_id if given).
+    def clear_command!(run_id: nil, command_id: nil)
+      clear_owned_file!(command_path, run_id: run_id, command_id: command_id)
     end
 
     def read_abort = read_json(abort_path, allow_missing: :ignore_corrupt)
@@ -118,6 +121,12 @@ module JitBench
     def clear_abort!
       File.delete(abort_path) if File.exist?(abort_path)
     end
+
+    # Lightweight boot beacon written on eligible web process startup (even outside
+    # an experiment) so the coordinator can verify new VM boot_id, active_jit, and
+    # release changes without starting a collector or thread.
+    def write_boot_beacon(data) = write_json_atomic(boot_beacon_path, data)
+    def read_boot_beacon = read_json(boot_beacon_path, allow_missing: :ignore_corrupt)
 
     def write_snapshot(snapshot)
       ensure_dirs!
@@ -134,11 +143,39 @@ module JitBench
       read_json(latest_snapshot_path, allow_missing: :ignore_corrupt)
     end
 
+    # Returns only snapshots with seq > after_seq, sorted by integer seq.
+    # Avoids re-reading/parsing earlier JSON history on every poll.
+    def read_snapshots_after(run_id:, boot_id:, after_seq: 0)
+      return [] unless Dir.exist?(snapshots_dir)
+
+      prefix = "#{sanitize_id(run_id)}-#{sanitize_id(boot_id)}-"
+      entries = []
+      Dir.each_child(snapshots_dir) do |name|
+        next unless name.start_with?(prefix) && name.end_with?(".json")
+
+        seq_str = name.delete_prefix(prefix).delete_suffix(".json")
+        next unless seq_str.match?(/\A\d+\z/)
+
+        seq = seq_str.to_i
+        next if seq <= after_seq
+
+        entries << [seq, File.join(snapshots_dir, name)]
+      end
+
+      entries.sort_by!(&:first)
+      entries.filter_map do |_seq, path|
+        read_json(path, allow_missing: :ignore_corrupt)
+      end
+    end
+
     def read_snapshots_for(run_id:, boot_id: nil)
       return [] unless Dir.exist?(snapshots_dir)
 
+      if boot_id
+        return read_snapshots_after(run_id: run_id, boot_id: boot_id, after_seq: 0)
+      end
+
       prefix = "#{sanitize_id(run_id)}-"
-      prefix += "#{sanitize_id(boot_id)}-" if boot_id
       Dir.glob(File.join(snapshots_dir, "#{prefix}*.json")).sort_by do |path|
         base = File.basename(path, ".json")
         base.split("-").last.to_i
@@ -171,6 +208,23 @@ module JitBench
     end
 
     private
+
+    def clear_owned_file!(path, run_id: nil, command_id: nil)
+      return false unless File.exist?(path)
+
+      if run_id || command_id
+        current = read_json(path, allow_missing: :ignore_corrupt)
+        if current
+          return false if run_id && current["run_id"] && current["run_id"] != run_id
+          return false if command_id && current["command_id"] && current["command_id"] != command_id
+        end
+      end
+
+      File.delete(path)
+      true
+    rescue Errno::ENOENT
+      false
+    end
 
     def with_schema(payload)
       data = payload.transform_keys(&:to_s)

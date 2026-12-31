@@ -130,7 +130,7 @@ module JitBench
 
     # Runs a short isolated child process with the same Ruby binary and env
     # to confirm no JIT is pre-enabled and that the target JIT activates cleanly.
-    def probe_jit(jit_name, ruby_bin: RbConfig.ruby, env: ENV.to_h, timeout_sec: 15)
+    def probe_jit(jit_name, ruby_bin: RbConfig.ruby, env: ENV.to_h, timeout_sec: 15, runner: Subprocess.method(:run))
       target = jit_name.to_s.downcase
       script = <<~'RUBY'
         require "json"
@@ -177,11 +177,20 @@ module JitBench
         puts JSON.generate(result)
       RUBY
 
-      stdout, stderr, status = Open3.capture3(env, ruby_bin, "-e", script, target)
+      stdout, stderr, status, timed_out = runner.call(env, ruby_bin, "-e", script, target, timeout_sec: timeout_sec)
+      if timed_out
+        return {
+          "target" => target,
+          "ok" => false,
+          "timed_out" => true,
+          "error" => "JIT probe timed out after #{timeout_sec}s"
+        }
+      end
+
       parsed = JSON.parse(stdout.lines.last.to_s)
-      unless status.success?
+      unless status&.success?
         parsed["ok"] = false
-        parsed["error"] ||= "Child exited with #{status.exitstatus}: #{stderr.strip}"
+        parsed["error"] ||= "Child exited with #{status&.exitstatus}: #{stderr.strip}"
       end
       parsed
     rescue StandardError => e

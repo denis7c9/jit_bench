@@ -24,4 +24,17 @@ class RuntimeTest < Minitest::Test
     rid = JitBench::Runtime.release_id(env: { "JIT_BENCH_RELEASE" => "release-2026-12-31" })
     assert_equal "release-2026-12-31", rid
   end
+
+  def test_probe_jit_enforces_timeout_sec
+    with_tmpdir do |dir|
+      hang_ruby = File.join(dir, "hang_ruby")
+      File.write(hang_ruby, "#!#{RbConfig.ruby}\nsleep 30\n")
+      File.chmod(0o755, hang_ruby)
+
+      res = JitBench::Runtime.probe_jit("yjit", ruby_bin: hang_ruby, timeout_sec: 0.3)
+      refute res["ok"]
+      assert_equal true, res["timed_out"]
+      assert_match(/timed out/i, res["error"])
+    end
+  end
 end

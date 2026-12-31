@@ -3,7 +3,7 @@
 module JitBench
   # Fixed-memory logarithmic histogram with <= 1% relative error across
   # [MIN_VALUE, MAX_VALUE] ms. Tracks underflow and overflow counts explicitly
-  # so percentiles falling outside the range are reported as unavailable (nil).
+  # so percentiles falling outside the range are distinguished from empty data.
   class Histogram
     MIN_VALUE = 0.1
     MAX_VALUE = 60_000.0
@@ -64,9 +64,12 @@ module JitBench
       @total_count.zero?
     end
 
-    # Returns percentile value in ms, or nil if empty or outside [MIN_VALUE, MAX_VALUE].
-    def percentile(pct)
-      return nil if @total_count.zero?
+    # Returns:
+    #   :empty    when no samples were recorded
+    #   :overflow when the requested percentile exceeds MAX_VALUE
+    #   Float     percentile value in ms (underflow clamps to MIN_VALUE)
+    def percentile_result(pct)
+      return :empty if @total_count.zero?
       raise ArgumentError, "percentile must be in (0, 100]" if pct <= 0 || pct > 100
 
       target = (pct / 100.0) * @total_count
@@ -81,18 +84,28 @@ module JitBench
         i += 1
       end
 
-      # Falls into overflow region -> unavailable
-      nil
+      :overflow
+    end
+
+    # Returns percentile value in ms, or nil if empty or outside [MIN_VALUE, MAX_VALUE].
+    def percentile(pct)
+      res = percentile_result(pct)
+      res.is_a?(Numeric) ? res : nil
     end
 
     def summary
+      p50 = percentile_result(50)
+      p95 = percentile_result(95)
+      p99 = percentile_result(99)
       {
         "count" => @total_count,
         "underflow" => @underflow,
         "overflow" => @overflow,
-        "p50_ms" => round_or_nil(percentile(50)),
-        "p95_ms" => round_or_nil(percentile(95)),
-        "p99_ms" => round_or_nil(percentile(99))
+        "p50_ms" => p50.is_a?(Numeric) ? p50.round(3) : nil,
+        "p95_ms" => p95.is_a?(Numeric) ? p95.round(3) : nil,
+        "p99_ms" => p99.is_a?(Numeric) ? p99.round(3) : nil,
+        "p95_overflow" => p95 == :overflow,
+        "p99_overflow" => p99 == :overflow
       }
     end
 
@@ -156,10 +169,6 @@ module JitBench
       low = self.class.bucket_lower_bound(idx)
       high = self.class.bucket_upper_bound(idx)
       (low + high) / 2.0
-    end
-
-    def round_or_nil(val)
-      val&.round(3)
     end
   end
 end

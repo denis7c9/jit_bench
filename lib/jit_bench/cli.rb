@@ -6,7 +6,7 @@ require "time"
 
 module JitBench
   class CLI
-    COMMANDS = %w[doctor run status abort report version help].freeze
+    COMMANDS = %w[doctor run status abort report recover version help].freeze
 
     def initialize(argv = ARGV, stdout: $stdout, stderr: $stderr)
       @argv = argv.dup
@@ -22,6 +22,7 @@ module JitBench
       when "status" then cmd_status
       when "abort" then cmd_abort
       when "report" then cmd_report
+      when "recover" then cmd_recover
       when "version", "-v", "--version"
         @stdout.puts "jit_bench #{JitBench::VERSION}"
         0
@@ -93,6 +94,9 @@ module JitBench
         o.on("--release ID", "Release identifier") { |v| attrs[:release_id] = v }
         o.on("--original-jit JIT", "Original JIT name for restore label") { |v| attrs[:original_jit] = v }
         o.on("--boot-timeout DUR", "Timeout waiting for new VM boot (e.g. 120s, 3m)") { |v| attrs[:boot_timeout_sec] = v }
+        o.on("--command-timeout DUR", "Timeout waiting for boundary flush ack (e.g. 30s)") { |v| attrs[:command_timeout_sec] = v }
+        o.on("--heartbeat-timeout DUR", "Timeout for stale collector heartbeats (e.g. 180s)") { |v| attrs[:heartbeat_timeout_sec] = v }
+        o.on("--min-coverage RATIO", Float, "Min window time coverage ratio in (0, 1]") { |v| attrs[:min_coverage_ratio] = v }
         o.on("--flush-interval SEC", Float, "Collector flush interval seconds") { |v| attrs[:flush_interval_sec] = v }
         o.on("--poll-interval SEC", Float, "Coordinator poll interval seconds") { |v| attrs[:poll_interval_sec] = v }
         o.on("--max-rss-mib N", Float, "Abort if RSS exceeds N MiB") { |v| attrs[:max_rss_mib] = v }
@@ -117,7 +121,7 @@ module JitBench
     end
 
     def cmd_status
-      opts = { state_dir: "tmp/jit_bench", json: false }
+      opts = { state_dir: nil, json: false }
       parser = OptionParser.new do |o|
         o.banner = "Usage: jit_bench status [options]"
         o.on("--state-dir DIR", "Isolated state directory") { |v| opts[:state_dir] = v }
@@ -125,7 +129,7 @@ module JitBench
       end
       parser.parse!(@argv)
 
-      store = Store.new(opts[:state_dir])
+      store = Store.new(Config.resolve_state_dir(explicit: opts[:state_dir]))
       state = store.read_state
       assignment = store.read_assignment(ignore_corrupt: true)
       latest_snap = store.read_latest_snapshot
@@ -154,7 +158,7 @@ module JitBench
     end
 
     def cmd_abort
-      opts = { state_dir: "tmp/jit_bench", reason: "requested via CLI" }
+      opts = { state_dir: nil, reason: "requested via CLI" }
       parser = OptionParser.new do |o|
         o.banner = "Usage: jit_bench abort [options]"
         o.on("--state-dir DIR", "Isolated state directory") { |v| opts[:state_dir] = v }
@@ -162,7 +166,7 @@ module JitBench
       end
       parser.parse!(@argv)
 
-      store = Store.new(opts[:state_dir])
+      store = Store.new(Config.resolve_state_dir(explicit: opts[:state_dir]))
       state = store.read_state
       unless state && state["phase"] != "done"
         @stdout.puts "No active JitBench run to abort in #{store.dir}"
@@ -179,7 +183,7 @@ module JitBench
     end
 
     def cmd_report
-      opts = { state_dir: "tmp/jit_bench", last: true, run_id: nil, json: false }
+      opts = { state_dir: nil, last: true, run_id: nil, json: false }
       parser = OptionParser.new do |o|
         o.banner = "Usage: jit_bench report [--last | --run ID] [options]"
         o.on("--state-dir DIR", "Isolated state directory") { |v| opts[:state_dir] = v }
@@ -189,7 +193,7 @@ module JitBench
       end
       parser.parse!(@argv)
 
-      store = Store.new(opts[:state_dir])
+      store = Store.new(Config.resolve_state_dir(explicit: opts[:state_dir]))
       report = store.read_report(opts[:run_id])
       unless report
         @stderr.puts "No report found in #{store.reports_dir}"
@@ -204,6 +208,31 @@ module JitBench
       0
     end
 
+    def cmd_recover
+      attrs = {}
+      parser = OptionParser.new do |o|
+        o.banner = "Usage: jit_bench recover [options]"
+        o.on("--state-dir DIR", "Isolated state directory") { |v| attrs[:state_dir] = v }
+        o.on("--restart ADAPTER", "Restart adapter: manual or puma") { |v| attrs[:restart_adapter] = v }
+        o.on("--state-file PATH", "Puma state file (required for --restart puma)") { |v| attrs[:state_file] = v }
+        o.on("--health-url URL", "HTTP health check URL") { |v| attrs[:health_url] = v }
+        o.on("--original-jit JIT", "Expected original JIT after restore") { |v| attrs[:original_jit] = v }
+        o.on("--release ID", "Expected release identifier") { |v| attrs[:release_id] = v }
+        o.on("--boot-timeout DUR", "Timeout waiting for restored VM boot") { |v| attrs[:boot_timeout_sec] = v }
+      end
+      parser.parse!(@argv)
+
+      config = Config.new(attrs)
+      info = Coordinator.new(config: config, output: @stdout).recover!
+      if info.nil?
+        @stdout.puts "No unfinished JitBench run to recover in #{config.state_dir}"
+        return 0
+      end
+
+      @stdout.puts "[JitBench] recovery status=#{info["status"]}#{info["details"] ? " details=#{info["details"]}" : ""}#{info["error"] ? " error=#{info["error"]}" : ""}"
+      info["status"] == "failed" ? 4 : 0
+    end
+
     def print_help(io = @stdout)
       io.puts <<~HELP
         JitBench #{JitBench::VERSION} — compare YJIT and ZJIT on live Rails traffic
@@ -216,6 +245,7 @@ module JitBench
           status   Show active or last run state and latest heartbeat
           abort    Signal the active coordinator to abort and restore
           report   Print the last or specified run report (--last | --run ID | --json)
+          recover  Recover an interrupted run (release-aware, bounded restore retries)
           version  Print gem version
           help     Show this help
       HELP

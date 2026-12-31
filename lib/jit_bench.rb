@@ -2,6 +2,7 @@
 
 require_relative "jit_bench/version"
 require_relative "jit_bench/errors"
+require_relative "jit_bench/subprocess"
 require_relative "jit_bench/config"
 require_relative "jit_bench/store"
 require_relative "jit_bench/histogram"

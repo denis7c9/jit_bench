@@ -4,29 +4,47 @@ require "time"
 
 module JitBench
   # Integrates JitBench into a single explicitly opted-in Rails web process.
-  # Never activates in console, rake, migrations, or background jobs.
+  # Never activates in console, rake, migrations, runner, or background job workers
+  # (Sidekiq, GoodJob, Solid Queue, Resque, etc.) even if env vars are inherited.
   module RailsIntegration
-    class << self
-      attr_reader :collector, :active_assignment
+    EXCLUDED_PROGS = %w[
+      pumactl rake rspec minitest irb pry sidekiq good_job resque solid_queue
+      jobs queue_worker
+    ].freeze
 
-      # Returns true when the current process is allowed to participate.
-      def eligible_process?(env: ENV, program_name: $PROGRAM_NAME, argv: ARGV)
+    EXCLUDED_RAILS_SUBCOMMANDS = %w[
+      console c runner r db:migrate db:prepare db:seed db:reset
+      assets:precompile assets:clobber test generate g destroy d routes notes
+    ].freeze
+
+    ALLOWED_WEB_PROGS = %w[puma rackup].freeze
+
+    class << self
+      attr_reader :collector, :active_assignment, :last_boot_beacon
+
+      # Returns true ONLY when the current process is explicitly opted in AND
+      # is an actual target web server process (not a worker, rake, runner, or console).
+      def eligible_process?(env: ENV, program_name: $PROGRAM_NAME, argv: ARGV,
+                            rails_server: defined?(::Rails::Server),
+                            rails_console: defined?(::Rails::Console),
+                            sidekiq_cli: defined?(::Sidekiq::CLI))
         return false unless env["JIT_BENCH_ENABLED"] == "1"
-        return false if defined?(::Rails::Console)
         return false if env["JIT_BENCH_ROLE"] && env["JIT_BENCH_ROLE"] != "web"
+        return false if rails_console || sidekiq_cli
 
         prog = File.basename(program_name.to_s)
-        return false if %w[rake rspec].include?(prog)
-        return false if argv.any? { |a| %w[console c db:migrate db:prepare assets:precompile].include?(a) }
+        return false if EXCLUDED_PROGS.include?(prog)
+        return false if argv.any? { |a| EXCLUDED_RAILS_SUBCOMMANDS.include?(a) || a.start_with?("db:", "assets:") }
 
-        true
+        return true if rails_server
+        return true if ALLOWED_WEB_PROGS.include?(prog)
+        return true if prog == "rails" && %w[s server].include?(argv[0])
+
+        false
       end
 
       def state_dir(env: ENV, app_root: nil)
-        return env["JIT_BENCH_STATE_DIR"] if env["JIT_BENCH_STATE_DIR"] && !env["JIT_BENCH_STATE_DIR"].empty?
-
-        root = app_root || (defined?(::Rails) && ::Rails.respond_to?(:root) && ::Rails.root ? ::Rails.root.to_s : Dir.pwd)
-        File.join(root, "tmp", "jit_bench")
+        Config.resolve_state_dir(env: env, app_root: app_root)
       end
 
       # Loads and validates assignment.json. Expired, corrupt, or release-mismatched
@@ -51,12 +69,34 @@ module JitBench
         nil
       end
 
-      # Called before Rails automatically enables YJIT/ZJIT.
-      def configure_rails!(config, env: ENV)
-        return false unless eligible_process?(env: env)
+      # Writes a single boot beacon file so the coordinator can verify new VM
+      # boot_id, active_jit, and release changes (including normal restore boots
+      # and boots that rejected a stale/mismatched assignment).
+      def write_boot_beacon!(store:, boot_id:, mode:, release_id:, active_jit:, run_id: nil, rejected_reason: nil)
+        beacon = {
+          "boot_id" => boot_id,
+          "pid" => Process.pid,
+          "mode" => mode,
+          "run_id" => run_id,
+          "active_jit" => active_jit,
+          "release_id" => release_id,
+          "ruby_version" => RUBY_VERSION,
+          "rejected_reason" => rejected_reason,
+          "booted_at" => Time.now.utc.iso8601(3)
+        }
+        store.write_boot_beacon(beacon)
+        @last_boot_beacon = beacon
+        beacon
+      rescue StandardError
+        nil
+      end
 
-        store = Store.new(state_dir(env: env))
-        release = Runtime.release_id(env: env)
+      # Called before Rails automatically enables YJIT/ZJIT.
+      def configure_rails!(config, env: ENV, app_root: nil, store: nil, eligibility_opts: {})
+        return false unless eligible_process?(env: env, **eligibility_opts)
+
+        store ||= Store.new(state_dir(env: env, app_root: app_root))
+        release = Runtime.release_id(app_root: app_root || Dir.pwd, env: env)
         assignment = load_valid_assignment(store: store, current_release_id: release)
         return false unless assignment
 
@@ -66,26 +106,57 @@ module JitBench
         true
       end
 
-      # Called inside the initializer to enable the assigned JIT and start collecting.
-      def activate!(env: ENV, app_root: nil, store: nil, collector_options: {})
-        return nil unless eligible_process?(env: env)
+      # Called inside the initializer to enable the assigned JIT and start collecting,
+      # OR to emit a lightweight normal-mode boot beacon when no valid assignment exists.
+      def activate!(env: ENV, app_root: nil, store: nil, collector_options: {}, eligibility_opts: {})
+        return nil unless eligible_process?(env: env, **eligibility_opts)
 
         store ||= Store.new(state_dir(env: env, app_root: app_root))
-        release = Runtime.release_id(app_root: app_root || Dir.pwd, env: env)
+        root = app_root || Dir.pwd
+        release = Runtime.release_id(app_root: root, env: env)
+        raw_assignment = store.read_assignment(ignore_corrupt: true)
         assignment = @active_assignment || load_valid_assignment(store: store, current_release_id: release)
-        return nil unless assignment
+        boot_id = Runtime.boot_id
+
+        unless assignment
+          rejected_reason =
+            if raw_assignment && raw_assignment["release_id"] && release != "unknown" && raw_assignment["release_id"] != release
+              "release_mismatch:#{raw_assignment["release_id"]}->#{release}"
+            elsif raw_assignment
+              "expired_or_invalid_assignment"
+            end
+          write_boot_beacon!(
+            store: store,
+            boot_id: boot_id,
+            mode: "normal",
+            release_id: release,
+            active_jit: Runtime.active_jit,
+            run_id: raw_assignment&.dig("run_id"),
+            rejected_reason: rejected_reason
+          )
+          return nil
+        end
 
         target_jit = assignment.fetch("expected_jit")
         Runtime.enable_jit!(target_jit)
 
-        fp = Runtime.fingerprint(env: env, app_root: app_root || Dir.pwd)
+        fp = Runtime.fingerprint(env: env, app_root: root)
         runtime_info = {
-          "boot_id" => Runtime.boot_id,
+          "boot_id" => boot_id,
           "active_jit" => Runtime.active_jit,
           "release_id" => release,
           "ruby_version" => RUBY_VERSION,
           "fingerprint" => fp
         }
+
+        write_boot_beacon!(
+          store: store,
+          boot_id: boot_id,
+          mode: "experiment",
+          release_id: release,
+          active_jit: Runtime.active_jit,
+          run_id: assignment["run_id"]
+        )
 
         opts = {
           store: store,
@@ -106,6 +177,7 @@ module JitBench
         @collector&.stop!(flush_final: false)
         @collector = nil
         @active_assignment = nil
+        @last_boot_beacon = nil
       end
     end
   end

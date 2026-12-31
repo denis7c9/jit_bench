@@ -27,8 +27,34 @@ class RestarterTest < Minitest::Test
 
       io = StringIO.new
       assert restarter.restart!(assignment: { "phase" => "boot_A", "expected_jit" => "yjit" }, output: io)
-      assert_equal ["pumactl", "-S", state_file, "status"], calls[0]
-      assert_equal ["pumactl", "-S", state_file, "restart"], calls[1]
+      assert_equal [nil, "pumactl", "-S", state_file, "status"], calls[0][0..4]
+      assert_equal [nil, "pumactl", "-S", state_file, "restart"], calls[1][0..4]
+    end
+  end
+
+  def test_puma_restarter_times_out_and_terminates_hanging_child
+    with_tmpdir do |dir|
+      state_file = File.join(dir, "puma.state")
+      File.write(state_file, "pid: 1234\n")
+      fake_bin = File.join(dir, "fake_pumactl")
+      File.write(fake_bin, "#!#{RbConfig.ruby}\nsleep 30\n")
+      File.chmod(0o755, fake_bin)
+
+      restarter = JitBench::Restarter::Puma.new(
+        state_file: state_file,
+        pumactl_bin: fake_bin,
+        status_timeout_sec: 0.3,
+        restart_timeout_sec: 0.3
+      )
+
+      preflight = restarter.preflight!
+      refute preflight["ok"]
+      assert_match(/timed out/i, preflight["error"])
+
+      err = assert_raises(JitBench::RestartError) do
+        restarter.restart!(assignment: { "phase" => "boot_A", "expected_jit" => "yjit" }, output: StringIO.new)
+      end
+      assert_match(/timed out/i, err.message)
     end
   end
 
