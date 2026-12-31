@@ -1490,7 +1490,7 @@ class CoordinatorTest < Minitest::Test
       assert_equal "restore_failed", store.read_state["phase"]
     end
 
-    # 6. Blank release_id "" classified as unverified (failed/restore_failed), and single read per wait iteration
+    # 6. Blank release_id "" classified as unverified (failed/restore_failed)
     with_tmpdir do |dir|
       clock = FakeClock.new(1000.0)
       utc = FakeUtcClock.new
@@ -1502,16 +1502,6 @@ class CoordinatorTest < Minitest::Test
         release_id: "rel-1", original_jit: "yjit",
         poll_interval_sec: 0.5, boot_timeout_sec: "1s", max_restart_attempts: 2
       )
-      reads = 0
-      orig_latest = store.method(:read_latest_snapshot)
-      store.define_singleton_method(:read_latest_snapshot) do
-        reads += 1
-        snap = orig_latest.call
-        # If coordinator ever read latest.json twice in one iteration, return an unknown snapshot on the second read!
-        return snap&.merge("release_id" => "unknown", "boot_id" => "late-swap") if reads == 3
-
-        snap
-      end
       restarter = FakeRestarter.new(on_restart: lambda { |assignment, _|
         store.write_snapshot(make_snapshot(
           run_id: assignment["run_id"], boot_id: "blank-rel", seq: 1, jit: "yjit",
@@ -1530,6 +1520,59 @@ class CoordinatorTest < Minitest::Test
       assert_equal "invalid_run", report.dig("evaluation", "status")
       assert_equal "failed", report.dig("restore", "status")
       assert_equal "restore_failed", store.read_state["phase"]
+      refute_match(/Verified boot_id=/, io.string)
+    end
+
+    # 7. Separate single-read test: valid snap on read 1 vs unknown on read 2 must happen on distinct sleeper ticks [0, 1]
+    with_tmpdir do |dir|
+      clock = FakeClock.new(1000.0)
+      utc = FakeUtcClock.new
+      store = JitBench::Store.new(dir)
+      store.write_boot_beacon("boot_id" => "pre-rel1", "mode" => "normal", "active_jit" => "yjit", "release_id" => "rel-1")
+      cfg = JitBench::Config.new(
+        state_dir: dir, warmup_sec: "0s", duration_sec: "10s", order: "yjit,yjit",
+        restart_adapter: "puma", state_file: File.join(dir, "puma.state"),
+        release_id: "rel-1", original_jit: "yjit",
+        poll_interval_sec: 0.5, boot_timeout_sec: "2s", max_restart_attempts: 2
+      )
+      ticks = 0
+      read_ticks = []
+      current_run_id = nil
+      post_restart_reads = 0
+      test_self = self
+      store.define_singleton_method(:read_latest_snapshot) do
+        return nil unless current_run_id
+
+        post_restart_reads += 1
+        read_ticks << ticks
+        # First post-restart poll returns nil; second returns unknown snapshot
+        return nil if post_restart_reads == 1
+
+        test_self.make_snapshot(
+          run_id: current_run_id, boot_id: "late-swap", seq: 1, jit: "yjit",
+          release_id: "unknown", started_at: utc.call.iso8601(3), ended_at: utc.call.iso8601(3)
+        )
+      end
+      restarter = FakeRestarter.new(on_restart: lambda { |assignment, _|
+        current_run_id = assignment["run_id"]
+      })
+      io = StringIO.new
+      report = JitBench::Coordinator.new(
+        config: cfg, store: store, restarter: restarter,
+        doctor: FakeDoctor.new(ok: true), clock: clock, utc_clock: utc,
+        sleeper: lambda { |sec|
+          ticks += 1
+          clock.advance(sec)
+          utc.advance(sec)
+        },
+        output: io, install_signals: false
+      ).run!
+
+      # Call 1 is pre-restart check (tick 0); calls 2 & 3 are first & second poll ticks (0 and 1).
+      assert_equal [0, 1], read_ticks.last(2), "wait loop must read latest.json once per poll tick"
+      assert_equal ["boot_A"], restarter.calls.map { |c| c["phase"] }
+      assert_equal "invalid_run", report.dig("evaluation", "status")
+      assert_equal "failed", report.dig("restore", "status")
       refute_match(/Verified boot_id=/, io.string)
     end
   end
