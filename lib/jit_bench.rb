@@ -1,0 +1,18 @@
+# frozen_string_literal: true
+
+require_relative "jit_bench/version"
+require_relative "jit_bench/errors"
+require_relative "jit_bench/config"
+require_relative "jit_bench/store"
+require_relative "jit_bench/histogram"
+require_relative "jit_bench/sampler"
+require_relative "jit_bench/system_metrics"
+require_relative "jit_bench/runtime"
+require_relative "jit_bench/collector"
+require_relative "jit_bench/restarter"
+require_relative "jit_bench/health_check"
+require_relative "jit_bench/reporter"
+require_relative "jit_bench/doctor"
+require_relative "jit_bench/coordinator"
+require_relative "jit_bench/cli"
+require_relative "jit_bench/railtie"

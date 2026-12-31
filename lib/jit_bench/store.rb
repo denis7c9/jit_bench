@@ -1,0 +1,185 @@
+# frozen_string_literal: true
+
+require "fileutils"
+require "json"
+require "securerandom"
+
+module JitBench
+  # Manages versioned JSON files in an isolated state directory outside the
+  # rotating release path. Uses flock for single-coordinator exclusion and
+  # temp-file + fsync + rename for atomic writes.
+  class Store
+    SCHEMA_VERSION = 1
+
+    attr_reader :dir
+
+    def initialize(dir)
+      @dir = File.expand_path(dir)
+    end
+
+    def ensure_dirs!
+      FileUtils.mkdir_p(snapshots_dir)
+      FileUtils.mkdir_p(reports_dir)
+      @dir
+    end
+
+    def lock_path = File.join(@dir, "coordinator.lock")
+    def state_path = File.join(@dir, "state.json")
+    def assignment_path = File.join(@dir, "assignment.json")
+    def command_path = File.join(@dir, "command.json")
+    def abort_path = File.join(@dir, "abort.json")
+    def snapshots_dir = File.join(@dir, "snapshots")
+    def latest_snapshot_path = File.join(snapshots_dir, "latest.json")
+    def reports_dir = File.join(@dir, "reports")
+    def latest_report_path = File.join(reports_dir, "latest.json")
+
+    def report_path(run_id)
+      File.join(reports_dir, "#{sanitize_id(run_id)}.json")
+    end
+
+    def snapshot_path(run_id, boot_id, seq)
+      File.join(snapshots_dir, "#{sanitize_id(run_id)}-#{sanitize_id(boot_id)}-#{seq.to_i}.json")
+    end
+
+    # Acquires an exclusive non-blocking lock for the coordinator lifetime.
+    def with_lock
+      ensure_dirs!
+      File.open(lock_path, File::RDWR | File::CREAT, 0o600) do |file|
+        unless file.flock(File::LOCK_EX | File::LOCK_NB)
+          raise LockError, "Another jit_bench coordinator is already running (lock: #{lock_path})"
+        end
+
+        file.rewind
+        file.truncate(0)
+        file.write("#{Process.pid}\n")
+        file.flush
+        begin
+          yield
+        ensure
+          file.flock(File::LOCK_UN)
+        end
+      end
+    end
+
+    def write_json_atomic(path, payload)
+      dir = File.dirname(path)
+      FileUtils.mkdir_p(dir)
+      data = JSON.pretty_generate(with_schema(payload)) + "\n"
+      tmp = File.join(dir, ".#{File.basename(path)}.tmp.#{Process.pid}.#{SecureRandom.hex(4)}")
+      File.open(tmp, File::WRONLY | File::CREAT | File::EXCL, 0o600) do |f|
+        f.write(data)
+        f.flush
+        f.fsync
+      end
+      File.rename(tmp, path)
+      path
+    rescue StandardError
+      File.delete(tmp) if tmp && File.exist?(tmp)
+      raise
+    end
+
+    def read_json(path, allow_missing: true)
+      return nil unless File.exist?(path)
+
+      raw = File.read(path)
+      parsed = JSON.parse(raw)
+      raise CorruptStateError, "Expected JSON object in #{path}" unless parsed.is_a?(Hash)
+
+      parsed
+    rescue JSON::ParserError => e
+      return nil if allow_missing == :ignore_corrupt
+
+      raise CorruptStateError, "Corrupt JSON in #{path}: #{e.message}"
+    end
+
+    def read_state = read_json(state_path)
+    def write_state(data) = write_json_atomic(state_path, data)
+
+    def read_assignment(ignore_corrupt: false)
+      read_json(assignment_path, allow_missing: ignore_corrupt ? :ignore_corrupt : true)
+    end
+
+    def write_assignment(data) = write_json_atomic(assignment_path, data)
+
+    def clear_assignment!
+      File.delete(assignment_path) if File.exist?(assignment_path)
+    end
+
+    def read_command = read_json(command_path, allow_missing: :ignore_corrupt)
+    def write_command(data) = write_json_atomic(command_path, data)
+
+    def clear_command!
+      File.delete(command_path) if File.exist?(command_path)
+    end
+
+    def read_abort = read_json(abort_path, allow_missing: :ignore_corrupt)
+    def write_abort(data) = write_json_atomic(abort_path, data)
+
+    def clear_abort!
+      File.delete(abort_path) if File.exist?(abort_path)
+    end
+
+    def write_snapshot(snapshot)
+      ensure_dirs!
+      run_id = snapshot.fetch("run_id")
+      boot_id = snapshot.fetch("boot_id")
+      seq = snapshot.fetch("seq")
+      specific = snapshot_path(run_id, boot_id, seq)
+      write_json_atomic(specific, snapshot)
+      write_json_atomic(latest_snapshot_path, snapshot)
+      specific
+    end
+
+    def read_latest_snapshot
+      read_json(latest_snapshot_path, allow_missing: :ignore_corrupt)
+    end
+
+    def read_snapshots_for(run_id:, boot_id: nil)
+      return [] unless Dir.exist?(snapshots_dir)
+
+      prefix = "#{sanitize_id(run_id)}-"
+      prefix += "#{sanitize_id(boot_id)}-" if boot_id
+      Dir.glob(File.join(snapshots_dir, "#{prefix}*.json")).sort_by do |path|
+        base = File.basename(path, ".json")
+        base.split("-").last.to_i
+      end.filter_map do |path|
+        read_json(path, allow_missing: :ignore_corrupt)
+      end
+    end
+
+    def write_report(report)
+      ensure_dirs!
+      run_id = report.fetch("run_id")
+      specific = report_path(run_id)
+      write_json_atomic(specific, report)
+      write_json_atomic(latest_report_path, report)
+      specific
+    end
+
+    def read_report(run_id = nil)
+      path = run_id ? report_path(run_id) : latest_report_path
+      read_json(path)
+    end
+
+    def list_report_ids
+      return [] unless Dir.exist?(reports_dir)
+
+      Dir.glob(File.join(reports_dir, "*.json"))
+         .map { |p| File.basename(p, ".json") }
+         .reject { |id| id == "latest" }
+         .sort
+    end
+
+    private
+
+    def with_schema(payload)
+      data = payload.transform_keys(&:to_s)
+      data["schema_version"] = SCHEMA_VERSION unless data.key?("schema_version")
+      data
+    end
+
+    def sanitize_id(value)
+      value.to_s.gsub(/[^a-zA-Z0-9_.-]/, "_")
+    end
+  end
+end
