@@ -1,0 +1,12 @@
+/.bundle/
+/vendor/bundle/
+/pkg/
+/tmp/
+/log/
+/coverage/
+/*.gem
+/.env
+/.env.*
+!/.env.example
+*.pem
+*.key
