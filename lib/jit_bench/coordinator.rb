@@ -113,6 +113,23 @@ module JitBench
       log(plan_summary)
       begin
         run_preflight!
+        @base_release_id = @config.release_id || Runtime.release_id
+        pre_beacon = @store.read_boot_beacon
+        @pre_run_boot_id = pre_beacon&.dig("boot_id")
+
+        # Fail closed BEFORE any assignment write or restart if the live beacon
+        # already runs a different release than requested.
+        if pre_beacon && pre_beacon["release_id"] && release_differs?(@base_release_id, pre_beacon["release_id"])
+          raise PreflightError, "Live boot.json release (#{pre_beacon["release_id"]}) does not match expected release (#{@base_release_id}); refusing to start"
+        end
+
+        capture_initial_original_jit!(pre_beacon)
+
+        # In automated mode, require a known original JIT BEFORE mutating state
+        # or restarting so restore can actually be verified later.
+        if @config.restart_adapter == "puma" && (@expected_original_jit.nil? || @expected_original_jit.to_s.empty?)
+          raise PreflightError, "original_jit is unknown (no --original-jit and no normal-mode pre-run boot.json); refusing to start automated run"
+        end
       rescue StandardError => e
         # No assignment was written and no restart was issued — mark done so
         # subsequent runs do not trigger recovery restarts.
@@ -124,10 +141,6 @@ module JitBench
         safe_persist_state!
         raise
       end
-
-      @base_release_id = @config.release_id || Runtime.release_id
-      @pre_run_boot_id = @store.read_boot_beacon&.dig("boot_id")
-      capture_initial_original_jit!
 
       jit_a, jit_b = @config.order
       restore_info = nil
@@ -167,7 +180,7 @@ module JitBench
       prev_assignment = @store.read_assignment(ignore_corrupt: true)
 
       # Never trigger recovery restarts for untouched runs that failed before writing assignment.json.
-      if prev_assignment.nil? && prev_state && !prev_state["assignment_written"] && %w[init preflight].include?(prev_state["phase"])
+      if prev_assignment.nil? && prev_state && !prev_state["assignment_written"] && %w[init preflight boot_A].include?(prev_state["phase"])
         return nil
       end
 
@@ -263,10 +276,10 @@ module JitBench
       log("[JitBench] Preflight OK (#{check_res["checks"].size} checks passed).")
     end
 
-    def capture_initial_original_jit!
+    def capture_initial_original_jit!(beacon = nil)
       return if @expected_original_jit
 
-      beacon = @store.read_boot_beacon
+      beacon ||= @store.read_boot_beacon
       if beacon && beacon["mode"] == "normal" && beacon["active_jit"]
         @expected_original_jit = beacon["active_jit"]
         @state["original_jit"] = @expected_original_jit
@@ -284,12 +297,12 @@ module JitBench
 
       transition!(boot_phase, expected_jit: jit_name)
       assignment = build_assignment(phase: boot_phase, expected_jit: jit_name)
+      @store.write_assignment(assignment)
       @assignment_changed = true
       @state["assignment_written"] = true
       @state["release_id"] = @base_release_id
       @state["original_jit"] = @expected_original_jit
       safe_persist_state!
-      @store.write_assignment(assignment)
 
       boot_snap = restart_and_wait_for_boot!(
         assignment: assignment,
@@ -574,7 +587,6 @@ module JitBench
     def check_boot_beacon_for_release_change!
       beacon = @store.read_boot_beacon
       return unless beacon && beacon["release_id"]
-      return if @pre_run_boot_id && beacon["boot_id"] == @pre_run_boot_id
       return unless release_differs?(@base_release_id, beacon["release_id"])
 
       @release_changed_to = beacon["release_id"]
@@ -751,7 +763,9 @@ module JitBench
       return false if exclude_boot_ids && exclude_boot_ids.include?(beacon["boot_id"])
       return false unless beacon["mode"] == "normal"
       return false if expected_jit && beacon["active_jit"] != expected_jit
-      return false if expected_release && expected_release != "unknown" && beacon["release_id"] && beacon["release_id"] != "unknown" && beacon["release_id"] != expected_release
+      if expected_release && expected_release != "unknown"
+        return false unless beacon["release_id"] == expected_release
+      end
 
       true
     end

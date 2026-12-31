@@ -45,7 +45,7 @@ class RailtieTest < Minitest::Test
         eligibility_opts: { program_name: "puma", argv: [] }
       )
       assert_nil collector
-      # Normal-mode beacon is emitted in config.after_initialize (AFTER :enable_yjit / :enable_zjit)
+      # Normal-mode beacon is emitted in initializer after :enable_yjit
       assert_nil store.read_boot_beacon
 
       beacon = JitBench::RailsIntegration.emit_normal_boot_beacon!(
@@ -59,6 +59,45 @@ class RailtieTest < Minitest::Test
       assert_match(/release_mismatch:rel-old->rel-new/, beacon["rejected_reason"])
     ensure
       JitBench::RailsIntegration.reset!
+    end
+  end
+
+  def test_railtie_normal_boot_beacon_runs_after_enable_yjit_in_real_rails
+    skip "Rails not available in this environment" unless system(RbConfig.ruby, "-e", "require 'rails/all'", out: File::NULL, err: File::NULL)
+
+    with_tmpdir do |dir|
+      script = <<~'RUBY'
+        require "json"
+        require "rails"
+        require "jit_bench"
+        state_dir = ARGV[0]
+        ENV["JIT_BENCH_ENABLED"] = "1"
+        ENV["JIT_BENCH_ROLE"] = "web"
+        ENV["JIT_BENCH_STATE_DIR"] = state_dir
+        ENV["JIT_BENCH_RELEASE"] = "rel-rails-test"
+        $0 = "puma"
+        ARGV.replace([])
+        class MiniApp < Rails::Application
+          config.eager_load = false
+          config.secret_key_base = "x" * 64
+          config.logger = Logger.new(IO::NULL)
+          config.yjit = true
+        end
+        MiniApp.initialize!
+        beacon = JitBench::Store.new(state_dir).read_boot_beacon
+        puts JSON.generate({
+          beacon_jit: beacon&.dig("active_jit"),
+          beacon_mode: beacon&.dig("mode"),
+          actual_jit: JitBench::Runtime.active_jit
+        })
+      RUBY
+
+      stdout, stderr, status = Open3.capture3(RbConfig.ruby, "-I#{File.expand_path("../lib", __dir__)}", "-e", script, dir)
+      assert status.success?, "child rails boot failed: #{stderr}"
+      data = JSON.parse(stdout.lines.last)
+      assert_equal "normal", data["beacon_mode"]
+      assert_equal data["actual_jit"], data["beacon_jit"], "boot.json active_jit must match post-enable_yjit VM state"
+      assert_equal "yjit", data["beacon_jit"] if JitBench::Runtime.yjit_defined?
     end
   end
 

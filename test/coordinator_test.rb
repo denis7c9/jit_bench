@@ -392,6 +392,7 @@ class CoordinatorTest < Minitest::Test
         restart_adapter: "puma",
         state_file: File.join(dir, "puma.state"),
         release_id: "rel-old",
+        original_jit: "yjit",
         poll_interval_sec: 2.0,
         boot_timeout_sec: "10s",
         max_restart_attempts: 3
@@ -1115,6 +1116,133 @@ class CoordinatorTest < Minitest::Test
       assert_equal %w[boot_A restore], restarter.calls.map { |c| c["phase"] }, "must NOT start phase B after overflow batch"
       assert_equal "invalid_run", report.dig("evaluation", "status")
       assert_match(/p95 guardrail exceeded.*overflow/i, report.dig("evaluation", "reasons").join("; "))
+    end
+  end
+
+  def test_unknown_original_jit_fails_preflight_in_automated_mode_before_restart
+    with_tmpdir do |dir|
+      store = JitBench::Store.new(dir)
+      cfg = JitBench::Config.new(
+        state_dir: dir,
+        restart_adapter: "puma",
+        state_file: File.join(dir, "puma.state"),
+        release_id: "rel-1",
+        order: "yjit,yjit"
+      )
+      restarter = FakeRestarter.new
+      err = assert_raises(JitBench::PreflightError) do
+        JitBench::Coordinator.new(
+          config: cfg, store: store, restarter: restarter,
+          doctor: FakeDoctor.new(ok: true), output: StringIO.new, install_signals: false
+        ).run!
+      end
+      assert_match(/original_jit is unknown/, err.message)
+      assert_empty restarter.calls
+      assert_nil store.read_assignment
+      assert_equal "done", store.read_state["phase"]
+      assert_equal "skipped", store.read_state["restore_status"]
+    end
+  end
+
+  def test_pre_run_release_mismatch_fails_closed_before_boot_a_and_unknown_restore_release_rejected
+    with_tmpdir do |dir|
+      store = JitBench::Store.new(dir)
+      store.write_boot_beacon("boot_id" => "live-new-rel", "mode" => "normal", "active_jit" => "yjit", "release_id" => "rel-new")
+      cfg = JitBench::Config.new(
+        state_dir: dir,
+        restart_adapter: "puma",
+        state_file: File.join(dir, "puma.state"),
+        release_id: "rel-old",
+        original_jit: "yjit",
+        order: "yjit,yjit"
+      )
+      restarter = FakeRestarter.new
+      err = assert_raises(JitBench::PreflightError) do
+        JitBench::Coordinator.new(
+          config: cfg, store: store, restarter: restarter,
+          doctor: FakeDoctor.new(ok: true), output: StringIO.new, install_signals: false
+        ).run!
+      end
+      assert_match(/does not match expected release/, err.message)
+      assert_empty restarter.calls
+      assert_nil store.read_assignment
+    end
+
+    with_tmpdir do |dir|
+      clock = FakeClock.new(1000.0)
+      utc = FakeUtcClock.new
+      store = JitBench::Store.new(dir)
+      cfg = JitBench::Config.new(
+        state_dir: dir,
+        warmup_sec: "0s",
+        duration_sec: "10s",
+        order: "yjit,yjit",
+        restart_adapter: "puma",
+        state_file: File.join(dir, "puma.state"),
+        release_id: "rel-1",
+        original_jit: "yjit",
+        poll_interval_sec: 5.0,
+        boot_timeout_sec: "5s",
+        command_timeout_sec: "2s",
+        max_restart_attempts: 1
+      )
+      restarter = FakeRestarter.new(on_restart: lambda { |assignment, _|
+        if assignment["phase"] == "restore"
+          # Unknown release must NOT be accepted as verified restore for known rel-1!
+          store.write_boot_beacon("boot_id" => "boot-restored-unknown", "mode" => "normal", "active_jit" => "yjit", "release_id" => "unknown")
+        else
+          vm = SimVM.new(store: store, run_id: assignment["run_id"], boot_id: "b-1", jit: "yjit", utc_clock: utc, release_id: "rel-1")
+          vm.emit_boot!
+        end
+      })
+      report = JitBench::Coordinator.new(
+        config: cfg, store: store, restarter: restarter,
+        doctor: FakeDoctor.new(ok: true), clock: clock, utc_clock: utc,
+        sleeper: ->(sec) { clock.advance(sec); utc.advance(sec) },
+        output: StringIO.new, install_signals: false
+      ).run!
+      assert_equal "failed", report.dig("restore", "status")
+    end
+  end
+
+  def test_enospc_on_first_write_assignment_skips_restore_restart
+    with_tmpdir do |dir|
+      clock = FakeClock.new(1000.0)
+      utc = FakeUtcClock.new
+      store = JitBench::Store.new(dir)
+      store.define_singleton_method(:write_assignment) { |*| raise Errno::ENOSPC, "No space left on device" }
+      cfg = JitBench::Config.new(
+        state_dir: dir,
+        warmup_sec: "0s",
+        duration_sec: "10s",
+        order: "yjit,yjit",
+        restart_adapter: "puma",
+        state_file: File.join(dir, "puma.state"),
+        release_id: "rel-1",
+        original_jit: "yjit"
+      )
+      restarter = FakeRestarter.new
+      report = JitBench::Coordinator.new(
+        config: cfg, store: store, restarter: restarter,
+        doctor: FakeDoctor.new(ok: true), clock: clock, utc_clock: utc,
+        sleeper: ->(sec) { clock.advance(sec); utc.advance(sec) },
+        output: StringIO.new, install_signals: false
+      ).run!
+
+      assert_empty restarter.calls
+      assert_equal "invalid_run", report.dig("evaluation", "status")
+      assert_equal "skipped", report.dig("restore", "status")
+      assert_equal false, store.read_state["assignment_written"]
+
+      # Also confirm recover! skips interrupted boot_A without assignment_written
+      store.write_state("run_id" => "crash-enospc", "phase" => "boot_A", "assignment_written" => false, "release_id" => "rel-1")
+      rec = JitBench::Coordinator.new(
+        config: cfg, store: store, restarter: restarter,
+        doctor: FakeDoctor.new(ok: true), clock: clock, utc_clock: utc,
+        output: StringIO.new, install_signals: false
+      ).recover!
+      assert_nil rec
+      assert_empty restarter.calls
     end
   end
 

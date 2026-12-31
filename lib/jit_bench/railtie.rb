@@ -203,9 +203,10 @@ module JitBench
         JitBench::RailsIntegration.activate!
       end
 
-      # Emit normal-mode boot beacon AFTER :enable_yjit / :enable_zjit so
-      # active_jit reflects the real JIT enabled by Rails.
-      config.after_initialize do
+      # Emit normal-mode boot beacon AFTER :enable_yjit so active_jit reflects
+      # the real JIT enabled by Rails (config.after_initialize runs inside
+      # :finisher_hook BEFORE :enable_yjit in Rails 8.1).
+      initializer "jit_bench.normal_boot_beacon", after: :enable_yjit do
         JitBench::RailsIntegration.emit_normal_boot_beacon!
       end
 
