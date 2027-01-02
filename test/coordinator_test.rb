@@ -1,6 +1,5 @@
 # frozen_string_literal: true
 
-require "socket"
 require_relative "test_helper"
 
 class CoordinatorTest < Minitest::Test
@@ -2079,52 +2078,104 @@ class CoordinatorTest < Minitest::Test
 
   def test_puma_recover_checks_saved_health_url_even_when_flag_omitted
     with_tmpdir do |dir|
-      store = JitBench::Store.new(dir)
-      # Bind an unused local port to guarantee health check failure cleanly.
-      server = TCPServer.new("127.0.0.1", 0)
-      dead_port = server.addr[1]
-      server.close
-      saved_url = "http://127.0.0.1:#{dead_port}/up"
+      saved_url = "http://127.0.0.1:4567/up"
+      checked_urls = []
+      health_ok = false
 
-      store.write_state(
-        "run_id" => "puma-dead-health",
-        "phase" => "measure_A",
-        "release_id" => "rel-1",
-        "original_jit" => "yjit",
-        "current_boot_id" => "boot-old",
-        "health_url" => saved_url,
-        "assignment_written" => true,
-        "restore_attempts" => 0
-      )
-      store.write_boot_beacon(
-        "boot_id" => "boot-restored-puma",
-        "mode" => "normal",
-        "active_jit" => "yjit",
-        "release_id" => "rel-1"
-      )
+      original_new = JitBench::HealthCheck.method(:new)
+      JitBench::HealthCheck.singleton_class.define_method(:new) do |url:, **kwargs|
+        checked_urls << url
+        obj = Object.new
+        obj.define_singleton_method(:check) { { "ok" => health_ok, "status" => health_ok ? 200 : 503 } }
+        obj
+      end
 
-      cfg = JitBench::Config.new(
-        state_dir: dir,
-        restart_adapter: "puma",
-        state_file: File.join(dir, "puma.state"),
-        release_id: "rel-1",
-        max_restart_attempts: 1,
-        boot_timeout_sec: 1,
-        poll_interval_sec: 0.2
-      )
-      clock = FakeClock.new
-      restarter = FakeRestarter.new
-      info = JitBench::Coordinator.new(
-        config: cfg,
-        store: store,
-        restarter: restarter,
-        clock: clock,
-        sleeper: ->(s) { clock.advance(s) },
-        output: StringIO.new,
-        install_signals: false
-      ).recover!
+      begin
+        # 1. Unhealthy saved URL must yield failed even with a fresh normal beacon.
+        store = JitBench::Store.new(dir)
+        store.write_state(
+          "run_id" => "puma-dead-health",
+          "phase" => "measure_A",
+          "release_id" => "rel-1",
+          "original_jit" => "yjit",
+          "current_boot_id" => "boot-old",
+          "health_url" => saved_url,
+          "assignment_written" => true,
+          "restore_attempts" => 0
+        )
+        cfg = JitBench::Config.new(
+          state_dir: dir,
+          restart_adapter: "puma",
+          state_file: File.join(dir, "puma.state"),
+          release_id: "rel-1",
+          max_restart_attempts: 1,
+          boot_timeout_sec: 1,
+          poll_interval_sec: 0.2
+        )
+        clock = FakeClock.new
+        restarter = FakeRestarter.new
+        restarter.define_singleton_method(:restart!) do |assignment:, output: $stdout|
+          calls << assignment
+          store.write_boot_beacon(
+            "boot_id" => "boot-restored-1",
+            "mode" => "normal",
+            "active_jit" => "yjit",
+            "release_id" => "rel-1"
+          )
+        end
 
-      assert_equal "failed", info["status"]
+        info = JitBench::Coordinator.new(
+          config: cfg,
+          store: store,
+          restarter: restarter,
+          clock: clock,
+          sleeper: ->(s) { clock.advance(s) },
+          output: StringIO.new,
+          install_signals: false
+        ).recover!
+
+        assert_equal "failed", info["status"]
+        assert_includes checked_urls, saved_url
+
+        # 2. Healthy saved URL with a fresh normal beacon must confirm ok.
+        checked_urls.clear
+        health_ok = true
+        store.write_state(
+          "run_id" => "puma-ok-health",
+          "phase" => "measure_A",
+          "release_id" => "rel-1",
+          "original_jit" => "yjit",
+          "current_boot_id" => "boot-restored-1",
+          "health_url" => saved_url,
+          "assignment_written" => true,
+          "restore_attempts" => 0
+        )
+        restarter2 = FakeRestarter.new
+        restarter2.define_singleton_method(:restart!) do |assignment:, output: $stdout|
+          calls << assignment
+          store.write_boot_beacon(
+            "boot_id" => "boot-restored-2",
+            "mode" => "normal",
+            "active_jit" => "yjit",
+            "release_id" => "rel-1"
+          )
+        end
+
+        info_ok = JitBench::Coordinator.new(
+          config: cfg,
+          store: store,
+          restarter: restarter2,
+          clock: FakeClock.new,
+          sleeper: ->(_) {},
+          output: StringIO.new,
+          install_signals: false
+        ).recover!
+
+        assert_equal "ok", info_ok["status"]
+        assert_equal [saved_url], checked_urls.uniq
+      ensure
+        JitBench::HealthCheck.singleton_class.define_method(:new, original_new)
+      end
     end
   end
 end

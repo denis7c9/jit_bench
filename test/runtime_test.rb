@@ -65,7 +65,7 @@ class RuntimeTest < Minitest::Test
         exit 0
       end
     RUBY
-    out, status = Open3.capture2(RbConfig.ruby, "--yjit", "--yjit-mem-size=64", "-I#{File.expand_path("../lib", __dir__)}", "-e", script)
+    out, status = Open3.capture2(RbConfig.ruby, "--yjit", "-I#{File.expand_path("../lib", __dir__)}", "-e", script)
     assert status.success?, "expected PreflightError, got: #{out}"
     assert_match(/already enabled/i, out)
   end
