@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require "socket"
 require_relative "test_helper"
 
 class CoordinatorTest < Minitest::Test
@@ -2073,6 +2074,57 @@ class CoordinatorTest < Minitest::Test
       assert_match(/failed to persist manual_pending state/, failed_info["error"])
       assert_match(/EMERGENCY RESTORE REQUIRED/, err_out.string)
       assert_equal %i[write_restore_pending restart_restore], order
+    end
+  end
+
+  def test_puma_recover_checks_saved_health_url_even_when_flag_omitted
+    with_tmpdir do |dir|
+      store = JitBench::Store.new(dir)
+      # Bind an unused local port to guarantee health check failure cleanly.
+      server = TCPServer.new("127.0.0.1", 0)
+      dead_port = server.addr[1]
+      server.close
+      saved_url = "http://127.0.0.1:#{dead_port}/up"
+
+      store.write_state(
+        "run_id" => "puma-dead-health",
+        "phase" => "measure_A",
+        "release_id" => "rel-1",
+        "original_jit" => "yjit",
+        "current_boot_id" => "boot-old",
+        "health_url" => saved_url,
+        "assignment_written" => true,
+        "restore_attempts" => 0
+      )
+      store.write_boot_beacon(
+        "boot_id" => "boot-restored-puma",
+        "mode" => "normal",
+        "active_jit" => "yjit",
+        "release_id" => "rel-1"
+      )
+
+      cfg = JitBench::Config.new(
+        state_dir: dir,
+        restart_adapter: "puma",
+        state_file: File.join(dir, "puma.state"),
+        release_id: "rel-1",
+        max_restart_attempts: 1,
+        boot_timeout_sec: 1,
+        poll_interval_sec: 0.2
+      )
+      clock = FakeClock.new
+      restarter = FakeRestarter.new
+      info = JitBench::Coordinator.new(
+        config: cfg,
+        store: store,
+        restarter: restarter,
+        clock: clock,
+        sleeper: ->(s) { clock.advance(s) },
+        output: StringIO.new,
+        install_signals: false
+      ).recover!
+
+      assert_equal "failed", info["status"]
     end
   end
 end

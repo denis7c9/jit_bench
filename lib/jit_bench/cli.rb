@@ -62,7 +62,7 @@ module JitBench
         o.on("--health-url URL", "HTTP health check URL") { |v| attrs[:health_url] = v }
         o.on("--ruby BIN", "Ruby binary to probe") { |v| attrs[:ruby_bin] = v }
         o.on("--release ID", "Expected release identifier") { |v| attrs[:release_id] = v }
-        o.on("--yjit-mem-size MiB", Integer, "YJIT exec_mem_size limit in MiB for YJIT probe") { |v| attrs[:yjit_mem_size] = v }
+        o.on("--yjit-mem-size MiB", Integer, "YJIT mem_size limit in MiB for YJIT probe") { |v| attrs[:yjit_mem_size] = v }
         o.on("--json", "Output JSON") { opts[:json] = true }
       end
       parser.parse!(@argv)
@@ -94,7 +94,7 @@ module JitBench
         o.on("--ruby BIN", "Ruby binary to probe") { |v| attrs[:ruby_bin] = v }
         o.on("--release ID", "Release identifier") { |v| attrs[:release_id] = v }
         o.on("--original-jit JIT", "Original JIT name for restore label") { |v| attrs[:original_jit] = v }
-        o.on("--yjit-mem-size MiB", Integer, "YJIT exec_mem_size limit in MiB during YJIT phase") { |v| attrs[:yjit_mem_size] = v }
+        o.on("--yjit-mem-size MiB", Integer, "YJIT mem_size limit in MiB during YJIT phase") { |v| attrs[:yjit_mem_size] = v }
         o.on("--boot-timeout DUR", "Timeout waiting for new VM boot (e.g. 120s, 3m)") { |v| attrs[:boot_timeout_sec] = v }
         o.on("--command-timeout DUR", "Timeout waiting for boundary flush ack (e.g. 30s)") { |v| attrs[:command_timeout_sec] = v }
         o.on("--heartbeat-timeout DUR", "Timeout for stale collector heartbeats (e.g. 180s)") { |v| attrs[:heartbeat_timeout_sec] = v }

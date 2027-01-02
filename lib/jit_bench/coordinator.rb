@@ -383,6 +383,7 @@ module JitBench
         exclude_boot_ids: [prev_boot_id, beacon&.dig("boot_id")].compact.uniq,
         max_attempts: remaining,
         attempts_offset: attempts_used,
+        health_url: prev_health_url,
         on_attempt: ->(total) {
           if prev_state
             prev_state["phase"] = "restore"
@@ -894,7 +895,7 @@ module JitBench
     #   5. release_id must match expected_release (else hand off to deploy WITHOUT restarting!).
     #   6. health_check must pass (when configured).
     def execute_verified_restore(run_id:, expected_release:, expected_jit:, exclude_boot_ids:,
-                                 max_attempts:, attempts_offset: 0, on_attempt: nil)
+                                 max_attempts:, attempts_offset: 0, on_attempt: nil, health_url: @config.health_url)
       if expected_jit.nil? || expected_jit.to_s.empty?
         log("[JitBench] ERROR: Cannot verify restore because original_jit is unknown (pass --original-jit or emit pre-run boot.json).")
         return {
@@ -928,7 +929,7 @@ module JitBench
               return block
             end
 
-            if valid_restore_beacon?(beacon, exclude_boot_ids: exclude_boot_ids, expected_jit: expected_jit, expected_release: expected_release) && health_ok?
+            if valid_restore_beacon?(beacon, exclude_boot_ids: exclude_boot_ids, expected_jit: expected_jit, expected_release: expected_release) && effective_health_ok?(health_url)
               log("[JitBench] Restore confirmed: boot_id=#{beacon["boot_id"]} jit=#{beacon["active_jit"].to_s.upcase} (attempt #{attempts}).")
               return {
                 "status" => "ok",

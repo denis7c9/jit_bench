@@ -49,6 +49,15 @@ module JitBench
       }
     end
 
+    def yjit_supports_mem_size?(mod = (yjit_defined? ? RubyVM::YJIT : nil))
+      return false unless mod && mod.respond_to?(:enable)
+
+      params = mod.method(:enable).parameters
+      params.any? { |type, name| type == :keyrest || ((type == :key || type == :keyreq) && name == :mem_size) }
+    rescue StandardError
+      false
+    end
+
     # Enables the requested JIT in the current VM and verifies only that JIT is enabled.
     def enable_jit!(jit_name, yjit_mem_size: nil)
       target = jit_name.to_s.downcase
@@ -60,8 +69,17 @@ module JitBench
         if yjit_mem_size
           mem = yjit_mem_size.to_i
           raise ConfigError, "yjit_mem_size must be > 0 (got #{yjit_mem_size.inspect})" if mem <= 0
+          if yjit_enabled?
+            raise PreflightError, "YJIT is already enabled before activation; cannot apply mem_size=#{mem} MiB"
+          end
+          unless yjit_supports_mem_size?
+            raise PreflightError, "RubyVM::YJIT.enable does not support mem_size: on Ruby #{RUBY_VERSION}"
+          end
 
-          RubyVM::YJIT.enable(mem_size: mem)
+          applied = RubyVM::YJIT.enable(mem_size: mem)
+          unless applied
+            raise PreflightError, "Failed to apply YJIT mem_size=#{mem} MiB (enable returned #{applied.inspect})"
+          end
         else
           RubyVM::YJIT.enable
         end
@@ -172,6 +190,16 @@ module JitBench
           result["error"] = "RubyVM::#{target.upcase} is not available in this Ruby build"
           puts JSON.generate(result)
           exit 0
+        end
+        if target == "yjit" && mem_size
+          params = mod.method(:enable).parameters
+          supports_mem = params.any? { |type, name| type == :keyrest || ((type == :key || type == :keyreq) && name == :mem_size) }
+          result["yjit_supports_mem_size"] = supports_mem
+          unless supports_mem
+            result["error"] = "RubyVM::YJIT.enable does not support mem_size: on Ruby #{RUBY_VERSION}"
+            puts JSON.generate(result)
+            exit 0
+          end
         end
         enabled = (target == "yjit" && mem_size) ? mod.enable(mem_size: mem_size) : mod.enable
         result["enable_returned"] = enabled
