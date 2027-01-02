@@ -101,6 +101,37 @@ class RailtieTest < Minitest::Test
     end
   end
 
+  def test_railtie_preserves_active_storage_before_eager_load
+    skip "Rails full stack not available in this environment" unless system(RbConfig.ruby, "-e", "require 'rails/all'", out: File::NULL, err: File::NULL)
+
+    script = <<~'RUBY'
+      require "rails"
+      require "active_storage/engine"
+      require "jit_bench"
+      class OrderApp < Rails::Application
+        config.eager_load = false
+        config.secret_key_base = "x" * 64
+        config.logger = Logger.new(IO::NULL)
+      end
+      names = OrderApp.instance.initializers.tsort.map(&:name)
+      as_idx = names.index("active_storage.attached")
+      eager_idx = names.index(:eager_load!)
+      yjit_idx = names.index(:enable_yjit)
+      beacon_idx = names.index("jit_bench.normal_boot_beacon")
+      raise "missing active_storage.attached" unless as_idx
+      raise "missing eager_load!" unless eager_idx
+      raise "missing enable_yjit" unless yjit_idx
+      raise "missing jit_bench.normal_boot_beacon" unless beacon_idx
+      raise "active_storage.attached (#{as_idx}) ran after eager_load! (#{eager_idx})" unless as_idx < eager_idx
+      raise "beacon (#{beacon_idx}) ran before enable_yjit (#{yjit_idx})" unless beacon_idx > yjit_idx
+      puts "ORDER_OK as=#{as_idx} eager=#{eager_idx} yjit=#{yjit_idx} beacon=#{beacon_idx}"
+    RUBY
+
+    stdout, stderr, status = Open3.capture3(RbConfig.ruby, "-I#{File.expand_path("../lib", __dir__)}", "-e", script)
+    assert status.success?, "initializer order check failed: #{stderr}\n#{stdout}"
+    assert_match(/ORDER_OK/, stdout)
+  end
+
   def test_load_valid_assignment_rejects_expired_corrupt_and_wrong_release
     with_tmpdir do |dir|
       store = JitBench::Store.new(dir)

@@ -205,15 +205,21 @@ module JitBench
         JitBench::RailsIntegration.activate!
       end
 
-      # Emit normal-mode boot beacon AFTER :enable_yjit so active_jit reflects
-      # the real JIT enabled by Rails (config.after_initialize runs inside
-      # :finisher_hook BEFORE :enable_yjit in Rails 8.1).
-      initializer "jit_bench.normal_boot_beacon", after: :enable_yjit do
-        JitBench::RailsIntegration.emit_normal_boot_beacon!
-      end
-
       at_exit do
         JitBench::RailsIntegration.collector&.stop!(flush_final: true)
+      end
+    end
+
+    # Register the post-enable_yjit beacon directly on Rails::Application::Finisher
+    # (NOT on JitBench::Railtie). Declaring `after: :enable_yjit` on a Railtie
+    # loaded before engines forces Rails' tsort to run :eager_load! before
+    # active_storage.attached, crashing production boot with missing has_one_attached.
+    if defined?(::Rails::Application)
+      require "rails/application/finisher"
+      unless ::Rails::Application::Finisher.initializers.any? { |i| i.name == "jit_bench.normal_boot_beacon" }
+        ::Rails::Application::Finisher.initializer "jit_bench.normal_boot_beacon", after: :enable_yjit do
+          JitBench::RailsIntegration.emit_normal_boot_beacon!
+        end
       end
     end
   end
