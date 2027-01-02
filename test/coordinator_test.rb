@@ -1596,4 +1596,330 @@ class CoordinatorTest < Minitest::Test
       assert_nil store.read_assignment
     end
   end
+
+  def test_manual_pending_blocks_new_run_and_preserves_state
+    with_tmpdir do |dir|
+      store = JitBench::Store.new(dir)
+      store.write_state(
+        "run_id" => "prev-manual",
+        "phase" => "measure_B",
+        "release_id" => "rel-1",
+        "original_jit" => "yjit",
+        "current_boot_id" => "boot-exp-b",
+        "assignment_written" => true
+      )
+      store.write_assignment("run_id" => "prev-manual", "expected_jit" => "zjit", "release_id" => "rel-1")
+      store.write_boot_beacon(
+        "boot_id" => "boot-exp-b",
+        "run_id" => "prev-manual",
+        "mode" => "experiment",
+        "active_jit" => "zjit",
+        "release_id" => "rel-1"
+      )
+
+      cfg = JitBench::Config.new(state_dir: dir, order: "yjit,yjit", restart_adapter: "manual", release_id: "rel-1")
+      restarter = FakeRestarter.new
+      err = assert_raises(JitBench::RestoreError) do
+        JitBench::Coordinator.new(
+          config: cfg,
+          store: store,
+          restarter: restarter,
+          doctor: FakeDoctor.new(ok: true),
+          output: StringIO.new,
+          install_signals: false
+        ).run!
+      end
+
+      assert_match(/prev-manual/, err.message)
+      assert_match(/--confirm-manual --run-id prev-manual/, err.message)
+      assert_nil store.read_assignment
+      assert_equal "prev-manual", store.read_state["run_id"]
+      assert_equal "restore_pending", store.read_state["phase"]
+      assert_equal "manual_pending", store.read_state["restore_status"]
+      assert_includes store.read_state["exclude_boot_ids"], "boot-exp-b"
+
+      # Legacy saved state (phase=done + restore_status=manual_pending) must also block new runs.
+      legacy = store.read_state
+      legacy["phase"] = "done"
+      store.write_state(legacy)
+      assert_raises(JitBench::RestoreError) do
+        JitBench::Coordinator.new(
+          config: cfg,
+          store: store,
+          restarter: FakeRestarter.new,
+          doctor: FakeDoctor.new(ok: true),
+          output: StringIO.new,
+          install_signals: false
+        ).run!
+      end
+      assert_nil store.read_assignment
+      assert_equal "prev-manual", store.read_state["run_id"]
+      assert_equal "restore_pending", store.read_state["phase"]
+    end
+  end
+
+  def test_manual_pending_confirms_via_new_normal_beacon_including_expired_assignment_reason
+    with_tmpdir do |dir|
+      store = JitBench::Store.new(dir)
+      store.write_state(
+        "run_id" => "prev-exp",
+        "phase" => "restore_pending",
+        "restore_status" => "manual_pending",
+        "release_id" => "rel-1",
+        "original_jit" => "yjit",
+        "started_at" => "2027-01-02T10:00:00.000Z",
+        "exclude_boot_ids" => ["boot-exp"],
+        "assignment_written" => true
+      )
+      cfg = JitBench::Config.new(state_dir: dir, restart_adapter: "manual", release_id: "rel-1", original_jit: "yjit")
+
+      # Stale pre-run normal beacon older than started_at must NOT confirm restore.
+      store.write_boot_beacon(
+        "boot_id" => "boot-old-normal",
+        "mode" => "normal",
+        "active_jit" => "yjit",
+        "release_id" => "rel-1",
+        "booted_at" => "2027-01-02T09:00:00.000Z"
+      )
+      stale = JitBench::Coordinator.new(
+        config: cfg, store: store, restarter: FakeRestarter.new,
+        health_check: FakeHealthCheck.new(ok: true), output: StringIO.new, install_signals: false
+      ).recover!
+      assert_equal "manual_pending", stale["status"]
+
+      # Fresh normal beacon with old run_id + rejected_reason=expired_or_invalid_assignment
+      # MUST remain pending when health fails, and NOT be added to exclude_boot_ids.
+      store.write_boot_beacon(
+        "boot_id" => "boot-restored",
+        "run_id" => "prev-exp",
+        "mode" => "normal",
+        "active_jit" => "yjit",
+        "release_id" => "rel-1",
+        "booted_at" => "2027-01-02T10:05:00.000Z",
+        "rejected_reason" => "expired_or_invalid_assignment"
+      )
+      unhealthy = JitBench::Coordinator.new(
+        config: cfg, store: store, restarter: FakeRestarter.new,
+        health_check: FakeHealthCheck.new(ok: false), output: StringIO.new, install_signals: false
+      ).recover!
+      assert_equal "manual_pending", unhealthy["status"]
+      refute_includes store.read_state["exclude_boot_ids"], "boot-restored"
+
+      # Unknown original_jit must NOT auto-confirm normal/zjit.
+      no_orig = store.read_state
+      no_orig["original_jit"] = nil
+      store.write_state(no_orig)
+      cfg_no_orig = JitBench::Config.new(state_dir: dir, restart_adapter: "manual", release_id: "rel-1")
+      pending_no_orig = JitBench::Coordinator.new(
+        config: cfg_no_orig, store: store, restarter: FakeRestarter.new,
+        health_check: FakeHealthCheck.new(ok: true), output: StringIO.new, install_signals: false
+      ).recover!
+      assert_equal "manual_pending", pending_no_orig["status"]
+
+      # Restore original_jit + healthy check -> confirms the fresh normal beacon!
+      with_orig = store.read_state
+      with_orig["original_jit"] = "yjit"
+      store.write_state(with_orig)
+      confirmed = JitBench::Coordinator.new(
+        config: cfg, store: store, restarter: FakeRestarter.new,
+        health_check: FakeHealthCheck.new(ok: true), output: StringIO.new, install_signals: false
+      ).recover!
+      assert_equal "ok", confirmed["status"]
+      assert_equal "done", store.read_state["phase"]
+      assert_equal "ok", store.read_state["restore_status"]
+    end
+  end
+
+  def test_orphan_assignment_persists_pending_and_foreign_run_id_refuses_clear
+    with_tmpdir do |dir|
+      store = JitBench::Store.new(dir)
+      store.write_assignment(
+        "run_id" => "orphan-1",
+        "expected_jit" => "zjit",
+        "release_id" => "rel-1",
+        "original_jit" => "yjit"
+      )
+      cfg = JitBench::Config.new(state_dir: dir, order: "yjit,yjit", restart_adapter: "manual", release_id: "rel-1")
+      assert_raises(JitBench::RestoreError) do
+        JitBench::Coordinator.new(
+          config: cfg, store: store, restarter: FakeRestarter.new,
+          doctor: FakeDoctor.new(ok: true), output: StringIO.new, install_signals: false
+        ).run!
+      end
+      assert_nil store.read_assignment
+      assert_equal "orphan-1", store.read_state["run_id"]
+      assert_equal "restore_pending", store.read_state["phase"]
+
+      # Second run must STILL block instead of writing boot_A!
+      assert_raises(JitBench::RestoreError) do
+        JitBench::Coordinator.new(
+          config: cfg, store: store, restarter: FakeRestarter.new,
+          doctor: FakeDoctor.new(ok: true), output: StringIO.new, install_signals: false
+        ).run!
+      end
+      assert_nil store.read_assignment
+
+      # Conflicting run_id between state.json and assignment.json must stop BEFORE clearing assignment.
+      store.write_state("run_id" => "state-run", "phase" => "measure_A", "release_id" => "rel-1", "assignment_written" => true)
+      store.write_assignment("run_id" => "foreign-run", "expected_jit" => "zjit", "release_id" => "rel-1")
+      assert_raises(JitBench::RestoreError) do
+        JitBench::Coordinator.new(
+          config: cfg, store: store, restarter: FakeRestarter.new,
+          output: StringIO.new, install_signals: false
+        ).recover!
+      end
+      assert_equal "foreign-run", store.read_assignment["run_id"]
+    end
+  end
+
+  def test_confirm_manual_rejects_puma_active_assignment_and_surfaces_write_errors
+    with_tmpdir do |dir|
+      store = JitBench::Store.new(dir)
+      store.write_state(
+        "run_id" => "run-off",
+        "phase" => "measure_B",
+        "restore_status" => "manual_pending",
+        "release_id" => "rel-1",
+        "original_jit" => "yjit",
+        "assignment_written" => true
+      )
+      store.write_assignment("run_id" => "run-off", "expected_jit" => "zjit", "release_id" => "rel-1")
+
+      puma_cfg = JitBench::Config.new(state_dir: dir, restart_adapter: "puma", state_file: File.join(dir, "puma.state"), release_id: "rel-1")
+      puma_restarter = FakeRestarter.new
+      assert_raises(JitBench::ConfigError) do
+        JitBench::Coordinator.new(
+          config: puma_cfg, store: store, restarter: puma_restarter,
+          output: StringIO.new, install_signals: false
+        ).recover!(confirm_manual: true, confirm_run_id: "run-off")
+      end
+      assert_empty puma_restarter.calls
+      assert_equal "run-off", store.read_assignment["run_id"]
+
+      manual_cfg = JitBench::Config.new(state_dir: dir, restart_adapter: "manual", release_id: "rel-1", original_jit: "yjit")
+      assert_raises(JitBench::ConfigError) do
+        JitBench::Coordinator.new(
+          config: manual_cfg, store: store, restarter: FakeRestarter.new,
+          output: StringIO.new, install_signals: false
+        ).recover!(confirm_manual: true, confirm_run_id: "run-off")
+      end
+      assert_equal "run-off", store.read_assignment["run_id"]
+
+      # ENOSPC during finalize_recovered_state must propagate instead of returning ok.
+      store.clear_assignment!(run_id: "run-off")
+      st = store.read_state
+      st["phase"] = "restore_pending"
+      store.write_state(st)
+      store.define_singleton_method(:write_state) { |_| raise Errno::ENOSPC, "disk full" }
+      assert_raises(Errno::ENOSPC) do
+        JitBench::Coordinator.new(
+          config: manual_cfg, store: store, restarter: FakeRestarter.new,
+          health_check: FakeHealthCheck.new(ok: true), output: StringIO.new, install_signals: false
+        ).recover!(confirm_manual: true, confirm_run_id: "run-off")
+      end
+    end
+  end
+
+  def test_manual_confirm_requires_matching_run_id_and_health_check
+    with_tmpdir do |dir|
+      store = JitBench::Store.new(dir)
+      store.write_state(
+        "run_id" => "run-off",
+        "phase" => "restore_pending",
+        "restore_status" => "manual_pending",
+        "release_id" => "rel-1",
+        "original_jit" => "yjit",
+        "exclude_boot_ids" => ["boot-exp"],
+        "assignment_written" => true
+      )
+      # Stale experiment beacon left on disk when JIT_BENCH_ENABLED was removed.
+      store.write_boot_beacon(
+        "boot_id" => "boot-exp",
+        "run_id" => "run-off",
+        "mode" => "experiment",
+        "active_jit" => "zjit",
+        "release_id" => "rel-1"
+      )
+      cfg = JitBench::Config.new(state_dir: dir, restart_adapter: "manual", release_id: "rel-1", original_jit: "yjit")
+
+      # Wrong run-id must fail.
+      assert_raises(JitBench::ConfigError) do
+        JitBench::Coordinator.new(
+          config: cfg, store: store, restarter: FakeRestarter.new,
+          output: StringIO.new, install_signals: false
+        ).recover!(confirm_manual: true, confirm_run_id: "wrong-id")
+      end
+      assert_equal "manual_pending", store.read_state["restore_status"]
+
+      # Failing health check keeps manual_pending.
+      pending = JitBench::Coordinator.new(
+        config: cfg, store: store, restarter: FakeRestarter.new,
+        health_check: FakeHealthCheck.new(ok: false),
+        output: StringIO.new, install_signals: false
+      ).recover!(confirm_manual: true, confirm_run_id: "run-off")
+      assert_equal "manual_pending", pending["status"]
+      assert_equal "restore_pending", store.read_state["phase"]
+
+      # Matching run-id + healthy check confirms restore.
+      ok = JitBench::Coordinator.new(
+        config: cfg, store: store, restarter: FakeRestarter.new,
+        health_check: FakeHealthCheck.new(ok: true),
+        output: StringIO.new, install_signals: false
+      ).recover!(confirm_manual: true, confirm_run_id: "run-off")
+      assert_equal "ok", ok["status"]
+      assert_equal "done", store.read_state["phase"]
+      assert_equal "ok", store.read_state["restore_status"]
+    end
+  end
+
+  def test_handed_off_to_deploy_recovery_blocks_new_run
+    with_tmpdir do |dir|
+      store = JitBench::Store.new(dir)
+      store.write_state(
+        "run_id" => "old-rel",
+        "phase" => "measure_A",
+        "release_id" => "rel-1",
+        "original_jit" => "yjit",
+        "assignment_written" => true
+      )
+      store.write_assignment("run_id" => "old-rel", "expected_jit" => "zjit", "release_id" => "rel-1")
+      store.write_boot_beacon(
+        "boot_id" => "boot-new-rel",
+        "mode" => "normal",
+        "active_jit" => "yjit",
+        "release_id" => "rel-2"
+      )
+
+      cfg = JitBench::Config.new(state_dir: dir, order: "yjit,yjit", restart_adapter: "manual", release_id: "rel-2")
+      restarter = FakeRestarter.new
+      err = assert_raises(JitBench::RestoreError) do
+        JitBench::Coordinator.new(
+          config: cfg, store: store, restarter: restarter,
+          doctor: FakeDoctor.new(ok: true),
+          output: StringIO.new, install_signals: false
+        ).run!
+      end
+      assert_match(/handed off to deploy/, err.message)
+      assert_empty restarter.calls
+      assert_nil store.read_assignment
+      assert_equal "handed_off_to_deploy", store.read_state["restore_status"]
+
+      # Second run against a new release whose beacon is still mode=experiment must also block.
+      store.write_boot_beacon(
+        "boot_id" => "boot-new-exp",
+        "mode" => "experiment",
+        "active_jit" => "zjit",
+        "release_id" => "rel-2"
+      )
+      assert_raises(JitBench::PreflightError) do
+        JitBench::Coordinator.new(
+          config: cfg, store: store, restarter: restarter,
+          doctor: FakeDoctor.new(ok: true),
+          output: StringIO.new, install_signals: false
+        ).run!
+      end
+      assert_empty restarter.calls
+      assert_nil store.read_assignment
+    end
+  end
 end

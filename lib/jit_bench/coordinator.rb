@@ -72,10 +72,14 @@ module JitBench
     end
 
     # Attempts crash recovery for any unfinished previous run under lock.
-    def recover!
+    def recover!(confirm_manual: false, confirm_run_id: nil)
       @store.with_lock do
         with_signal_traps do
-          recover_previous_run_if_needed!(standalone: true)
+          recover_previous_run_if_needed!(
+            standalone: true,
+            confirm_manual: confirm_manual,
+            confirm_run_id: confirm_run_id
+          )
         end
       end
     end
@@ -104,8 +108,17 @@ module JitBench
     def execute_locked!
       # Recover any interrupted previous run BEFORE overwriting state.json.
       recovery = recover_previous_run_if_needed!
-      if recovery && recovery["status"] == "failed"
-        raise RestoreError, "Previous run (#{recovery["run_id"]}) failed to restore: #{recovery["error"]}"
+      if recovery && %w[failed manual_pending handed_off_to_deploy].include?(recovery["status"])
+        msg = case recovery["status"]
+              when "manual_pending"
+                hint = manual_confirm_hint(recovery["run_id"], recovery["health_url"])
+                "Previous run (#{recovery["run_id"]}) awaits manual restore confirmation; restart the web instance and run: #{hint}"
+              when "handed_off_to_deploy"
+                "Previous run (#{recovery["run_id"]}) was handed off to deploy; refusing to start a new run automatically"
+              else
+                "Previous run (#{recovery["run_id"]}) failed to restore: #{recovery["error"]}"
+              end
+        raise RestoreError, msg
       end
 
       @state = initial_state
@@ -119,12 +132,20 @@ module JitBench
         @pre_run_boot_id = pre_beacon&.dig("boot_id")
 
         # Fail closed BEFORE any assignment write or restart if the live beacon
-        # has a missing, unknown, or different release than expected.
+        # has a missing, unknown, or different release than expected, or is still
+        # running in experiment mode.
         if pre_beacon && release_mismatch_or_unverified?(@base_release_id, pre_beacon["release_id"])
           raise PreflightError, "Live boot.json release (#{pre_beacon["release_id"].inspect}) does not match expected release (#{@base_release_id}); refusing to start"
         end
+        if pre_beacon && pre_beacon["mode"] && pre_beacon["mode"] != "normal"
+          raise PreflightError, "Live boot.json mode is #{pre_beacon["mode"].inspect} (not normal); refusing to start a new run over an unconfirmed experiment VM"
+        end
 
         capture_initial_original_jit!(pre_beacon)
+        @state["pre_run_boot_id"] = @pre_run_boot_id if @pre_run_boot_id
+        @state["exclude_boot_ids"] = [@pre_run_boot_id].compact.uniq
+        @state["health_url"] = @config.health_url if @config.health_url
+        safe_persist_state!
 
         # In automated mode, require a known original JIT BEFORE mutating state
         # or restarting so restore can actually be verified later.
@@ -167,7 +188,12 @@ module JitBench
       safe_write_report(report)
       emit_report(report)
 
-      @state["phase"] = restore_info["status"] == "failed" ? "restore_failed" : "done"
+      @state["phase"] = case restore_info["status"]
+                        when "failed" then "restore_failed"
+                        when "manual_pending" then "restore_pending"
+                        else "done"
+                        end
+      @state["exclude_boot_ids"] = restore_info["exclude_boot_ids"] if restore_info["exclude_boot_ids"]
       @state["finished_at"] = now_iso
       @state["result_status"] = report.dig("evaluation", "status")
       @state["restore_status"] = restore_info["status"]
@@ -176,24 +202,75 @@ module JitBench
       report
     end
 
-    def recover_previous_run_if_needed!(standalone: false)
+    def recover_previous_run_if_needed!(standalone: false, confirm_manual: false, confirm_run_id: nil)
+      if confirm_manual && @config.restart_adapter != "manual"
+        raise ConfigError, "--confirm-manual is only valid with --restart manual"
+      end
+      if confirm_manual && (confirm_run_id.nil? || confirm_run_id.to_s.strip.empty?)
+        raise ConfigError, "--confirm-manual requires --run-id <RUN_ID>"
+      end
+
       prev_state = @store.read_state
       prev_assignment = @store.read_assignment(ignore_corrupt: true)
 
+      if prev_state && prev_assignment &&
+         prev_state["run_id"] && prev_assignment["run_id"] &&
+         prev_state["run_id"] != prev_assignment["run_id"]
+        raise RestoreError, "Conflicting run_id between state.json (#{prev_state["run_id"]}) and assignment.json (#{prev_assignment["run_id"]}); refusing to clear foreign assignment"
+      end
+
       # Never trigger recovery restarts for untouched runs that failed before writing assignment.json.
       if prev_assignment.nil? && prev_state && !prev_state["assignment_written"] && %w[init preflight boot_A].include?(prev_state["phase"])
+        raise ConfigError, "No pending manual restore found for run_id=#{confirm_run_id}" if confirm_manual
         return nil
       end
 
-      needs_recovery = (prev_state && prev_state["phase"] != "done") || !prev_assignment.nil?
-      return nil unless needs_recovery
+      needs_recovery = (prev_state && (prev_state["phase"] != "done" || prev_state["restore_status"] == "manual_pending")) || !prev_assignment.nil?
+      unless needs_recovery
+        raise ConfigError, "No pending manual restore found for run_id=#{confirm_run_id}" if confirm_manual
+        return nil
+      end
 
       prev_run_id = prev_state&.dig("run_id") || prev_assignment&.dig("run_id") || "unknown"
       prev_release = prev_state&.dig("release_id") || prev_assignment&.dig("release_id")
       prev_boot_id = prev_state&.dig("current_boot_id")
       prev_orig_jit = prev_state&.dig("original_jit") || prev_assignment&.dig("original_jit") || @config.original_jit
+      prev_health_url = prev_state&.dig("health_url") || @config.health_url
       attempts_used = prev_state&.dig("restore_attempts").to_i
       current_release = @config.release_id || Runtime.release_id
+      saved_excludes = (Array(prev_state&.dig("exclude_boot_ids")) + [prev_state&.dig("pre_run_boot_id"), prev_boot_id]).compact.uniq
+
+      if confirm_manual
+        if prev_state.nil? || prev_state["run_id"] != confirm_run_id
+          raise ConfigError, "--confirm-manual requires matching pending --run-id #{prev_run_id}"
+        end
+        unless prev_state["phase"] == "restore_pending" && prev_state["restore_status"] == "manual_pending"
+          raise ConfigError, "--confirm-manual requires an existing restore_pending state (got phase=#{prev_state["phase"].inspect}, restore_status=#{prev_state["restore_status"].inspect})"
+        end
+        unless prev_assignment.nil?
+          raise ConfigError, "Active assignment.json still exists for run=#{prev_run_id}; run plain recover first before --confirm-manual"
+        end
+      end
+
+      # Persist a minimal pending state BEFORE deleting an orphan assignment.json so
+      # a subsequent run cannot overwrite or bypass recovery.
+      if prev_state.nil? && prev_assignment
+        prev_state = {
+          "schema_version" => Store::SCHEMA_VERSION,
+          "run_id" => prev_run_id,
+          "phase" => "restore_pending",
+          "restore_status" => "manual_pending",
+          "release_id" => prev_release,
+          "original_jit" => prev_orig_jit,
+          "health_url" => prev_health_url,
+          "assignment_written" => true,
+          "exclude_boot_ids" => saved_excludes,
+          "started_at" => prev_assignment["created_at"] || now_iso,
+          "updated_at" => now_iso,
+          "restore_attempts" => 0
+        }
+        @store.write_state(prev_state)
+      end
 
       log("[JitBench] Recovering unfinished previous run=#{prev_run_id} (phase=#{prev_state&.dig("phase") || "unknown"}, attempts_used=#{attempts_used})")
 
@@ -212,10 +289,59 @@ module JitBench
       end
 
       if @config.restart_adapter == "manual"
+        if confirm_manual
+          unless effective_health_ok?(prev_health_url)
+            hint = manual_confirm_hint(prev_run_id, prev_health_url)
+            info = {
+              "run_id" => prev_run_id,
+              "status" => "manual_pending",
+              "health_url" => prev_health_url,
+              "exclude_boot_ids" => saved_excludes,
+              "details" => "health check failed; manual restore remains pending (#{hint})"
+            }
+            finalize_recovered_state(prev_state, info, attempts_used)
+            return info
+          end
+          info = {
+            "run_id" => prev_run_id,
+            "status" => "ok",
+            "manual_confirmed_at" => now_iso,
+            "details" => "manual restore confirmed by operator"
+          }
+          finalize_recovered_state(prev_state, info, attempts_used)
+          return info
+        end
+
+        if prev_orig_jit && !prev_orig_jit.to_s.empty? &&
+           fresh_restore_beacon?(beacon, prev_state["started_at"]) &&
+           valid_restore_beacon?(beacon, exclude_boot_ids: saved_excludes, expected_jit: prev_orig_jit, expected_release: prev_release) &&
+           effective_health_ok?(prev_health_url)
+          log("[JitBench] Manual restore confirmed via boot.json: boot_id=#{beacon["boot_id"]} jit=#{beacon["active_jit"].to_s.upcase}.")
+          info = {
+            "run_id" => prev_run_id,
+            "status" => "ok",
+            "boot_id" => beacon["boot_id"],
+            "active_jit" => beacon["active_jit"],
+            "details" => "manual restore confirmed via boot.json"
+          }
+          finalize_recovered_state(prev_state, info, attempts_used)
+          return info
+        end
+
+        next_excludes = saved_excludes.dup
+        next_excludes << beacon["boot_id"] if beacon && beacon["boot_id"] && beacon["mode"] != "normal"
+        next_excludes.uniq!
+        hint = manual_confirm_hint(prev_run_id, prev_health_url)
         restore_assignment = { "run_id" => prev_run_id, "phase" => "restore", "expected_jit" => prev_orig_jit || "original" }
-        @restarter.restart!(assignment: restore_assignment, output: @output)
-        info = { "run_id" => prev_run_id, "status" => "manual_pending", "details" => "cleared stale assignment; manual restart requested" }
+        info = {
+          "run_id" => prev_run_id,
+          "status" => "manual_pending",
+          "health_url" => prev_health_url,
+          "exclude_boot_ids" => next_excludes,
+          "details" => "cleared stale assignment; manual restart requested (confirm with: #{hint})"
+        }
         finalize_recovered_state(prev_state, info, attempts_used)
+        @restarter.restart!(assignment: restore_assignment, output: @output)
         return info
       end
 
@@ -254,14 +380,19 @@ module JitBench
     def finalize_recovered_state(prev_state, info, attempts)
       return unless prev_state
 
-      prev_state["phase"] = info["status"] == "failed" ? "restore_failed" : "done"
+      prev_state["phase"] = case info["status"]
+                            when "failed" then "restore_failed"
+                            when "manual_pending" then "restore_pending"
+                            else "done"
+                            end
       prev_state["restore_status"] = info["status"]
       prev_state["restore_attempts"] = attempts
+      prev_state["health_url"] = info["health_url"] if info["health_url"]
+      prev_state["exclude_boot_ids"] = info["exclude_boot_ids"] if info["exclude_boot_ids"]
+      prev_state["manual_confirmed_at"] = info["manual_confirmed_at"] if info["manual_confirmed_at"]
       prev_state["recovered_at"] = now_iso
       prev_state["updated_at"] = now_iso
       @store.write_state(prev_state)
-    rescue StandardError
-      nil
     end
 
     def run_preflight!
@@ -682,9 +813,17 @@ module JitBench
       end
 
       if @config.restart_adapter == "manual"
+        pre_restore_boot_id = beacon&.dig("boot_id")
+        exclude_boot_ids = [@pre_run_boot_id, @last_experiment_boot_id, pre_restore_boot_id].compact.uniq
         restore_assignment = { "run_id" => @run_id, "phase" => "restore", "expected_jit" => @expected_original_jit || "original" }
         @restarter.restart!(assignment: restore_assignment, output: @output)
-        return { "status" => "manual_pending", "details" => "assignment cleared; manual restart requested" }
+        hint = manual_confirm_hint(@run_id, @config.health_url)
+        return {
+          "status" => "manual_pending",
+          "health_url" => @config.health_url,
+          "exclude_boot_ids" => exclude_boot_ids,
+          "details" => "assignment cleared; manual restart requested (confirm with: #{hint})"
+        }
       end
 
       pre_restore_boot_id = @store.read_boot_beacon&.dig("boot_id")
@@ -921,6 +1060,28 @@ module JitBench
       return true unless @health_check
 
       @health_check.check["ok"]
+    end
+
+    def effective_health_ok?(health_url)
+      return @health_check.check["ok"] if @health_check
+      return true if health_url.nil? || health_url.to_s.strip.empty?
+
+      HealthCheck.new(url: health_url).check["ok"]
+    end
+
+    def fresh_restore_beacon?(beacon, started_at)
+      return false unless beacon.is_a?(Hash) && beacon["booted_at"] && started_at
+
+      Time.iso8601(beacon["booted_at"].to_s) > Time.iso8601(started_at.to_s)
+    rescue ArgumentError
+      false
+    end
+
+    def manual_confirm_hint(run_id, health_url = @config.health_url)
+      parts = ["jit_bench recover --state-dir #{@store.dir} --restart manual"]
+      parts << "--health-url #{health_url}" if health_url && !health_url.to_s.strip.empty?
+      parts << "--confirm-manual --run-id #{run_id}"
+      parts.join(" ")
     end
 
     def split_thirds(snaps)

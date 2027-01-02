@@ -104,4 +104,41 @@ class CLITest < Minitest::Test
       assert_match(/recovery status=failed/, out.string)
     end
   end
+
+  def test_recover_confirm_manual_via_cli
+    with_tmpdir do |dir|
+      store = JitBench::Store.new(dir)
+      store.write_state(
+        "run_id" => "r-man",
+        "phase" => "restore_pending",
+        "restore_status" => "manual_pending",
+        "release_id" => "rel-1",
+        "original_jit" => "yjit",
+        "assignment_written" => true
+      )
+
+      out = StringIO.new
+      code = JitBench::CLI.new(
+        ["recover", "--state-dir", dir, "--restart", "manual", "--release", "rel-1", "--confirm-manual", "--run-id", "r-man"],
+        stdout: out,
+        stderr: StringIO.new
+      ).start
+      assert_equal 0, code
+      assert_match(/recovery status=ok/, out.string)
+      assert_equal "done", store.read_state["phase"]
+      assert_equal "ok", store.read_state["restore_status"]
+    end
+
+    # Empty state dir with --confirm-manual must fail with exit code 2 (not 0).
+    with_tmpdir do |empty_dir|
+      err = StringIO.new
+      code = JitBench::CLI.new(
+        ["recover", "--state-dir", empty_dir, "--restart", "manual", "--confirm-manual", "--run-id", "ghost"],
+        stdout: StringIO.new,
+        stderr: err
+      ).start
+      assert_equal 2, code
+      assert_match(/No pending manual restore/, err.string)
+    end
+  end
 end

@@ -114,7 +114,7 @@ module JitBench
       return 0 if config.dry_run
 
       restore_status = result.dig("restore", "status")
-      return 4 if restore_status == "failed"
+      return 4 if %w[failed manual_pending].include?(restore_status)
 
       status = result.dig("evaluation", "status")
       status == "invalid_run" ? 1 : 0
@@ -210,6 +210,7 @@ module JitBench
 
     def cmd_recover
       attrs = {}
+      opts = { confirm_manual: false, run_id: nil }
       parser = OptionParser.new do |o|
         o.banner = "Usage: jit_bench recover [options]"
         o.on("--state-dir DIR", "Isolated state directory") { |v| attrs[:state_dir] = v }
@@ -219,18 +220,23 @@ module JitBench
         o.on("--original-jit JIT", "Expected original JIT after restore") { |v| attrs[:original_jit] = v }
         o.on("--release ID", "Expected release identifier") { |v| attrs[:release_id] = v }
         o.on("--boot-timeout DUR", "Timeout waiting for restored VM boot") { |v| attrs[:boot_timeout_sec] = v }
+        o.on("--confirm-manual", "Confirm manual restore after restarting with original flags") { opts[:confirm_manual] = true }
+        o.on("--run-id ID", "Run ID to confirm (required with --confirm-manual)") { |v| opts[:run_id] = v }
       end
       parser.parse!(@argv)
 
       config = Config.new(attrs)
-      info = Coordinator.new(config: config, output: @stdout).recover!
+      info = Coordinator.new(config: config, output: @stdout).recover!(
+        confirm_manual: opts[:confirm_manual],
+        confirm_run_id: opts[:run_id]
+      )
       if info.nil?
         @stdout.puts "No unfinished JitBench run to recover in #{config.state_dir}"
         return 0
       end
 
       @stdout.puts "[JitBench] recovery status=#{info["status"]}#{info["details"] ? " details=#{info["details"]}" : ""}#{info["error"] ? " error=#{info["error"]}" : ""}"
-      info["status"] == "failed" ? 4 : 0
+      %w[failed manual_pending].include?(info["status"]) ? 4 : 0
     end
 
     def print_help(io = @stdout)
