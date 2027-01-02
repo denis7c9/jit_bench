@@ -1922,4 +1922,157 @@ class CoordinatorTest < Minitest::Test
       assert_nil store.read_assignment
     end
   end
+
+  def test_recover_rejects_mismatched_health_url
+    with_tmpdir do |dir|
+      store = JitBench::Store.new(dir)
+      store.write_state(
+        "run_id" => "r-health",
+        "phase" => "restore_pending",
+        "restore_status" => "manual_pending",
+        "release_id" => "rel-1",
+        "original_jit" => "yjit",
+        "health_url" => "http://127.0.0.1:9999/up",
+        "assignment_written" => true
+      )
+
+      cfg = JitBench::Config.new(
+        state_dir: dir,
+        restart_adapter: "manual",
+        release_id: "rel-1",
+        health_url: "http://127.0.0.1:9999/other"
+      )
+      err = assert_raises(JitBench::ConfigError) do
+        JitBench::Coordinator.new(
+          config: cfg,
+          store: store,
+          restarter: FakeRestarter.new,
+          health_check: FakeHealthCheck.new(ok: true),
+          output: StringIO.new,
+          install_signals: false
+        ).recover!(confirm_manual: true, confirm_run_id: "r-health")
+      end
+
+      assert_match(/does not match saved run health_url/, err.message)
+      assert_equal "restore_pending", store.read_state["phase"]
+      assert_equal "manual_pending", store.read_state["restore_status"]
+    end
+  end
+
+  def test_run_refuses_stale_experiment_beacon_without_overwriting_state
+    with_tmpdir do |dir|
+      store = JitBench::Store.new(dir)
+      store.write_state(
+        "run_id" => "r-confirmed",
+        "phase" => "done",
+        "restore_status" => "ok",
+        "release_id" => "rel-1",
+        "original_jit" => "yjit"
+      )
+      store.write_boot_beacon(
+        "boot_id" => "boot-stale-exp",
+        "mode" => "experiment",
+        "active_jit" => "zjit",
+        "release_id" => "rel-1"
+      )
+
+      cfg = JitBench::Config.new(state_dir: dir, order: "yjit,yjit", restart_adapter: "manual", release_id: "rel-1")
+      restarter = FakeRestarter.new
+      err = assert_raises(JitBench::PreflightError) do
+        JitBench::Coordinator.new(
+          config: cfg,
+          store: store,
+          restarter: restarter,
+          doctor: FakeDoctor.new(ok: true),
+          output: StringIO.new,
+          install_signals: false
+        ).run!
+      end
+
+      assert_match(/not normal/, err.message)
+      assert_empty restarter.calls
+      assert_equal "r-confirmed", store.read_state["run_id"]
+      assert_equal "done", store.read_state["phase"]
+      assert_equal "ok", store.read_state["restore_status"]
+    end
+  end
+
+  def test_manual_restore_persists_pending_before_restart_and_surfaces_write_error
+    with_tmpdir do |dir|
+      order = []
+      store = JitBench::Store.new(dir)
+      def store.set_recorder(order, fail_on_restore: false)
+        @order = order
+        @fail_on_restore = fail_on_restore
+      end
+      def store.write_state(data)
+        if data["phase"] == "restore_pending"
+          @order << :write_restore_pending
+          raise Errno::ENOSPC, "No space left on device" if @fail_on_restore
+        end
+        super
+      end
+      store.set_recorder(order, fail_on_restore: false)
+
+      restarter = FakeRestarter.new
+      def restarter.set_recorder(order)
+        @order = order
+      end
+      def restarter.restart!(assignment:, output: $stdout)
+        @order << :"restart_#{assignment["phase"]}"
+        super
+      end
+      restarter.set_recorder(order)
+
+      cfg = JitBench::Config.new(
+        state_dir: dir,
+        order: "yjit,yjit",
+        warmup_sec: 0,
+        duration_sec: 1,
+        restart_adapter: "manual",
+        release_id: "rel-1",
+        original_jit: "yjit"
+      )
+      out = StringIO.new
+      coord = JitBench::Coordinator.new(
+        config: cfg,
+        store: store,
+        restarter: restarter,
+        doctor: FakeDoctor.new(ok: true),
+        output: out,
+        install_signals: false
+      )
+      coord.instance_variable_set(:@state, { "run_id" => coord.run_id, "phase" => "measure_A", "assignment_written" => true })
+      coord.instance_variable_set(:@assignment_changed, true)
+      coord.instance_variable_set(:@base_release_id, "rel-1")
+      coord.instance_variable_set(:@expected_original_jit, "yjit")
+
+      info = coord.send(:perform_restore!)
+      assert_equal "manual_pending", info["status"]
+      assert_equal %i[write_restore_pending restart_restore], order
+
+      # When persisting restore_pending fails, must NOT return ok/manual_pending silently!
+      order.clear
+      store.set_recorder(order, fail_on_restore: true)
+      err_out = StringIO.new
+      coord2 = JitBench::Coordinator.new(
+        config: cfg,
+        store: store,
+        restarter: restarter,
+        doctor: FakeDoctor.new(ok: true),
+        output: err_out,
+        install_signals: false
+      )
+      coord2.instance_variable_set(:@state, { "run_id" => coord2.run_id, "phase" => "measure_A", "assignment_written" => true })
+      coord2.instance_variable_set(:@assignment_changed, true)
+      coord2.instance_variable_set(:@base_release_id, "rel-1")
+      coord2.instance_variable_set(:@expected_original_jit, "yjit")
+
+      failed_info = coord2.send(:perform_restore!)
+      assert_equal "failed", failed_info["status"]
+      assert_match(/failed to persist manual_pending state/, failed_info["error"])
+      assert_match(/EMERGENCY RESTORE REQUIRED/, err_out.string)
+      assert_equal %i[write_restore_pending restart_restore], order
+    end
+  end
 end

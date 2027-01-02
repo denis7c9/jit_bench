@@ -40,7 +40,7 @@ module JitBench
                   :min_coverage_ratio, :max_restart_attempts, :assignment_ttl_sec,
                   :max_rss_mib, :max_error_pct, :max_p95_ms,
                   :excluded_actions, :excluded_paths, :thresholds,
-                  :ruby_bin, :release_id, :original_jit, :dry_run, :assume_yes
+                  :ruby_bin, :release_id, :original_jit, :yjit_mem_size, :dry_run, :assume_yes
 
     # Single source of truth for state_dir priority across CLI and Railtie:
     #   1. explicit flag (--state-dir)
@@ -92,6 +92,7 @@ module JitBench
       @ruby_bin = attrs.fetch(:ruby_bin, RbConfig.ruby)
       @release_id = attrs[:release_id]
       @original_jit = attrs[:original_jit]&.to_s&.downcase
+      @yjit_mem_size = attrs[:yjit_mem_size]&.to_i
       @dry_run = !!attrs.fetch(:dry_run, false)
       @assume_yes = !!attrs.fetch(:assume_yes, false)
 
@@ -109,6 +110,10 @@ module JitBench
 
       if @original_jit && !%w[yjit zjit none].include?(@original_jit)
         raise ConfigError, "Invalid --original-jit '#{@original_jit}' (expected: yjit, zjit, or none)"
+      end
+
+      if @yjit_mem_size && @yjit_mem_size <= 0
+        raise ConfigError, "yjit_mem_size must be > 0 (got #{@yjit_mem_size})"
       end
 
       raise ConfigError, "warmup must be >= 0 seconds" if @warmup_sec.negative?
@@ -162,6 +167,7 @@ module JitBench
         "max_error_pct" => @max_error_pct,
         "max_p95_ms" => @max_p95_ms,
         "original_jit" => @original_jit,
+        "yjit_mem_size" => @yjit_mem_size,
         "excluded_actions" => @excluded_actions,
         "excluded_paths" => @excluded_paths,
         "thresholds" => @thresholds.transform_keys(&:to_s)

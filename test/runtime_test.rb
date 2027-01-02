@@ -37,4 +37,14 @@ class RuntimeTest < Minitest::Test
       assert_match(/timed out/i, res["error"])
     end
   end
+
+  def test_probe_jit_supports_yjit_mem_size
+    res = JitBench::Runtime.probe_jit("yjit", yjit_mem_size: 32)
+    if JitBench::Runtime.yjit_defined?
+      assert_equal true, res["ok"]
+      assert_equal 32, res["yjit_mem_size"]
+    else
+      refute res["ok"]
+    end
+  end
 end

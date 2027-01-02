@@ -50,14 +50,21 @@ module JitBench
     end
 
     # Enables the requested JIT in the current VM and verifies only that JIT is enabled.
-    def enable_jit!(jit_name)
+    def enable_jit!(jit_name, yjit_mem_size: nil)
       target = jit_name.to_s.downcase
       case target
       when "yjit"
         raise PreflightError, "RubyVM::YJIT is not available in this Ruby build" unless yjit_defined?
         raise PreflightError, "Cannot enable YJIT while ZJIT is already enabled" if zjit_enabled?
 
-        RubyVM::YJIT.enable
+        if yjit_mem_size
+          mem = yjit_mem_size.to_i
+          raise ConfigError, "yjit_mem_size must be > 0 (got #{yjit_mem_size.inspect})" if mem <= 0
+
+          RubyVM::YJIT.enable(mem_size: mem)
+        else
+          RubyVM::YJIT.enable
+        end
         unless yjit_enabled? && !zjit_enabled?
           raise PreflightError, "Failed to verify YJIT activation (active: #{active_jit})"
         end
@@ -130,11 +137,13 @@ module JitBench
 
     # Runs a short isolated child process with the same Ruby binary and env
     # to confirm no JIT is pre-enabled and that the target JIT activates cleanly.
-    def probe_jit(jit_name, ruby_bin: RbConfig.ruby, env: ENV.to_h, timeout_sec: 15, runner: Subprocess.method(:run))
+    def probe_jit(jit_name, ruby_bin: RbConfig.ruby, env: ENV.to_h, timeout_sec: 15, runner: Subprocess.method(:run), yjit_mem_size: nil)
       target = jit_name.to_s.downcase
+      mem_arg = (target == "yjit" && yjit_mem_size && yjit_mem_size.to_i > 0) ? yjit_mem_size.to_i.to_s : ""
       script = <<~'RUBY'
         require "json"
         target = ARGV[0]
+        mem_size = ARGV[1].to_s.empty? ? nil : ARGV[1].to_i
         def safe_enabled?(mod)
           mod && mod.respond_to?(:enabled?) ? !!mod.enabled? : false
         end
@@ -149,6 +158,7 @@ module JitBench
           "zjit_defined" => !zjit_mod.nil?,
           "pre_yjit_enabled" => safe_enabled?(yjit_mod),
           "pre_zjit_enabled" => safe_enabled?(zjit_mod),
+          "yjit_mem_size" => mem_size,
           "ok" => false,
           "error" => nil
         }
@@ -163,7 +173,7 @@ module JitBench
           puts JSON.generate(result)
           exit 0
         end
-        enabled = mod.enable
+        enabled = (target == "yjit" && mem_size) ? mod.enable(mem_size: mem_size) : mod.enable
         result["enable_returned"] = enabled
         result["post_yjit_enabled"] = safe_enabled?(yjit_mod)
         result["post_zjit_enabled"] = safe_enabled?(zjit_mod)
@@ -177,7 +187,7 @@ module JitBench
         puts JSON.generate(result)
       RUBY
 
-      stdout, stderr, status, timed_out = runner.call(env, ruby_bin, "-e", script, target, timeout_sec: timeout_sec)
+      stdout, stderr, status, timed_out = runner.call(env, ruby_bin, "-e", script, target, mem_arg, timeout_sec: timeout_sec)
       if timed_out
         return {
           "target" => target,

@@ -121,9 +121,11 @@ module JitBench
 
         boot_id = Runtime.boot_id
         target_jit = assignment.fetch("expected_jit")
-        Runtime.enable_jit!(target_jit)
+        yjit_mem_size = assignment["yjit_mem_size"]
+        Runtime.enable_jit!(target_jit, yjit_mem_size: yjit_mem_size)
 
         fp = Runtime.fingerprint(env: env, app_root: root)
+        fp["yjit_mem_size"] = yjit_mem_size if target_jit.to_s.downcase == "yjit" && yjit_mem_size
         runtime_info = {
           "boot_id" => boot_id,
           "active_jit" => Runtime.active_jit,

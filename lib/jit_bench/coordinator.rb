@@ -56,8 +56,9 @@ module JitBench
         "  restart adapter: #{@config.restart_adapter}#{@config.state_file ? " (#{@config.state_file})" : ""}",
         "  state dir: #{@store.dir}",
         "  sample rate: #{(@config.sample_rate * 100.0).round}%",
+        (@config.yjit_mem_size ? "  yjit_mem_size: #{@config.yjit_mem_size} MiB" : nil),
         "  stop conditions: #{stop_conditions_summary}"
-      ].join("\n")
+      ].compact.join("\n")
     end
 
     def run!
@@ -119,6 +120,13 @@ module JitBench
                 "Previous run (#{recovery["run_id"]}) failed to restore: #{recovery["error"]}"
               end
         raise RestoreError, msg
+      end
+
+      # Fail closed BEFORE overwriting state.json if live boot.json is still in
+      # experiment mode (e.g. after --confirm-manual with the gem disabled).
+      pre_beacon = @store.read_boot_beacon
+      if pre_beacon && pre_beacon["mode"] && pre_beacon["mode"] != "normal"
+        raise PreflightError, "Live boot.json mode is #{pre_beacon["mode"].inspect} (not normal); restart in normal mode (without assignment) before starting a new run"
       end
 
       @state = initial_state
@@ -197,7 +205,13 @@ module JitBench
       @state["finished_at"] = now_iso
       @state["result_status"] = report.dig("evaluation", "status")
       @state["restore_status"] = restore_info["status"]
-      safe_persist_state!
+      begin
+        @store.write_state(@state)
+      rescue StandardError => e
+        hint = manual_confirm_hint(@run_id, @config.health_url)
+        log("[JitBench] ERROR: failed to persist final state (#{e.message}). Verify original runtime manually and run: #{hint}")
+        raise RestoreError, "Failed to persist final run state (#{@state["phase"]}): #{e.message}"
+      end
 
       report
     end
@@ -235,7 +249,13 @@ module JitBench
       prev_release = prev_state&.dig("release_id") || prev_assignment&.dig("release_id")
       prev_boot_id = prev_state&.dig("current_boot_id")
       prev_orig_jit = prev_state&.dig("original_jit") || prev_assignment&.dig("original_jit") || @config.original_jit
-      prev_health_url = prev_state&.dig("health_url") || @config.health_url
+      saved_health_url = prev_state&.dig("health_url")
+      if saved_health_url && !saved_health_url.to_s.strip.empty? &&
+         @config.health_url && !@config.health_url.to_s.strip.empty? &&
+         @config.health_url.to_s.strip != saved_health_url.to_s.strip
+        raise ConfigError, "--health-url (#{@config.health_url}) does not match saved run health_url (#{saved_health_url}); refusing to override saved health check"
+      end
+      prev_health_url = (saved_health_url && !saved_health_url.to_s.strip.empty?) ? saved_health_url : @config.health_url
       attempts_used = prev_state&.dig("restore_attempts").to_i
       current_release = @config.release_id || Runtime.release_id
       saved_excludes = (Array(prev_state&.dig("exclude_boot_ids")) + [prev_state&.dig("pre_run_boot_id"), prev_boot_id]).compact.uniq
@@ -816,8 +836,33 @@ module JitBench
         pre_restore_boot_id = beacon&.dig("boot_id")
         exclude_boot_ids = [@pre_run_boot_id, @last_experiment_boot_id, pre_restore_boot_id].compact.uniq
         restore_assignment = { "run_id" => @run_id, "phase" => "restore", "expected_jit" => @expected_original_jit || "original" }
-        @restarter.restart!(assignment: restore_assignment, output: @output)
         hint = manual_confirm_hint(@run_id, @config.health_url)
+
+        # Persist critical pending restore state BEFORE asking for manual restart.
+        @state["phase"] = "restore_pending"
+        @state["restore_status"] = "manual_pending"
+        @state["exclude_boot_ids"] = exclude_boot_ids
+        @state["health_url"] = @config.health_url if @config.health_url
+        @state["updated_at"] = now_iso
+        state_err = nil
+        begin
+          @store.write_state(@state)
+        rescue StandardError => e
+          state_err = e
+          log("[JitBench] ERROR: failed to persist restore_pending state BEFORE manual restart prompt: #{e.message}")
+        end
+
+        @restarter.restart!(assignment: restore_assignment, output: @output)
+        if state_err
+          log("[JitBench] EMERGENCY RESTORE REQUIRED: restore original runtime manually (RUBYOPT/config) and verify health. State error: #{state_err.message}")
+          return {
+            "status" => "failed",
+            "health_url" => @config.health_url,
+            "exclude_boot_ids" => exclude_boot_ids,
+            "error" => "failed to persist manual_pending state: #{state_err.message}"
+          }
+        end
+
         return {
           "status" => "manual_pending",
           "health_url" => @config.health_url,
@@ -1063,10 +1108,15 @@ module JitBench
     end
 
     def effective_health_ok?(health_url)
+      if health_url && !health_url.to_s.strip.empty?
+        if @health_check && @config.health_url && @config.health_url.to_s.strip == health_url.to_s.strip
+          return @health_check.check["ok"]
+        end
+        return HealthCheck.new(url: health_url).check["ok"]
+      end
       return @health_check.check["ok"] if @health_check
-      return true if health_url.nil? || health_url.to_s.strip.empty?
 
-      HealthCheck.new(url: health_url).check["ok"]
+      true
     end
 
     def fresh_restore_beacon?(beacon, started_at)
@@ -1106,7 +1156,9 @@ module JitBench
         "excluded_paths" => @config.excluded_paths,
         "created_at" => now.iso8601(3),
         "expires_at" => (now + @config.computed_assignment_ttl_sec).iso8601(3)
-      }
+      }.tap do |h|
+        h["yjit_mem_size"] = @config.yjit_mem_size if @config.yjit_mem_size
+      end
     end
 
     def update_assignment_phase!(assignment, phase)

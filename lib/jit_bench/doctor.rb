@@ -78,12 +78,15 @@ module JitBench
     end
 
     def check_jit_probe(jit_name)
-      res = @probe_runner.call(jit_name, ruby_bin: @config.ruby_bin)
+      probe_kwargs = { ruby_bin: @config.ruby_bin }
+      probe_kwargs[:yjit_mem_size] = @config.yjit_mem_size if jit_name == "yjit" && @config.yjit_mem_size
+      res = @probe_runner.call(jit_name, **probe_kwargs)
       if res["ok"]
+        mem_note = (jit_name == "yjit" && @config.yjit_mem_size) ? ", mem_size=#{@config.yjit_mem_size} MiB" : ""
         {
           "name" => "jit_probe_#{jit_name}",
           "ok" => true,
-          "details" => "#{jit_name.upcase} activated cleanly in isolated child VM (Ruby #{res["ruby_version"]})"
+          "details" => "#{jit_name.upcase} activated cleanly in isolated child VM (Ruby #{res["ruby_version"]}#{mem_note})"
         }
       else
         {

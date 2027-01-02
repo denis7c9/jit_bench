@@ -141,4 +141,26 @@ class CLITest < Minitest::Test
       assert_match(/No pending manual restore/, err.string)
     end
   end
+
+  def test_yjit_mem_size_cli_option_and_validation
+    with_tmpdir do |dir|
+      out = StringIO.new
+      code = JitBench::CLI.new(
+        ["run", "--mode", "quick", "--state-dir", dir, "--yjit-mem-size", "32", "--dry-run"],
+        stdout: out,
+        stderr: StringIO.new
+      ).start
+      assert_equal 0, code
+      assert_match(/yjit_mem_size: 32 MiB/, out.string)
+
+      err = StringIO.new
+      bad = JitBench::CLI.new(
+        ["run", "--mode", "quick", "--state-dir", dir, "--yjit-mem-size", "0", "--dry-run"],
+        stdout: StringIO.new,
+        stderr: err
+      ).start
+      assert_equal 2, bad
+      assert_match(/yjit_mem_size must be > 0/, err.string)
+    end
+  end
 end
